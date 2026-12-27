@@ -35,6 +35,7 @@
 
 #include "featurise.h"
 #include "chai_pool.h"   // (chaiFasta: the a3m records; chaiTokenise in chai_msa.h is the same alphabet)
+#include "pool_avx2.h"
 
 namespace lf {
 
@@ -69,6 +70,18 @@ inline const std::array<uint8_t, 256>& upperLut() {
     return a;
   }();
   return t;
+}
+
+inline bool upperLutIsAsciiOnly() noexcept {
+  static const bool yes = [] {
+    const auto& u = upperLut();
+    for (int i = 0; i < 256; ++i) {
+      const uint8_t expected = (uint8_t)((i >= 'a' && i <= 'z') ? (i - 32) : i);
+      if (u[(size_t)i] != expected) return false;
+    }
+    return true;
+  }();
+  return yes;
 }
 
 inline const std::array<int8_t, 256>& protLut() {
@@ -254,15 +267,265 @@ struct FlatScanResult {
   bool foundWs;
 };
 
-inline FlatScanResult scanFlatOnly(std::string_view line, bool checkWs,
-                                   std::vector<char>& flat,
-                                   const std::array<uint8_t, 256>& up,
-                                   const std::array<int8_t, 256>& pLut,
-                                   const std::array<uint8_t, 256>& ws) {
-  const size_t n = line.size();
-  if (flat.size() < n + 1) flat.resize(n + 1);
-  char* fDst = flat.data();
-  const unsigned char* src = (const unsigned char*)line.data();
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2")))
+inline FlatScanResult scanFlatBufferAvx2(const unsigned char* src, size_t n, bool checkWs,
+                                         char* fDst,
+                                         const std::array<uint8_t, 256>& up,
+                                         const std::array<int8_t, 256>& pLut,
+                                         const std::array<uint8_t, 256>& ws) noexcept {
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i v32 = _mm256_set1_epi8(32);
+  const __m256i vSpace = _mm256_set1_epi8(' ');
+  const __m256i vWsLo = _mm256_set1_epi8(8);
+  const __m256i vWsHi = _mm256_set1_epi8(14);
+
+  size_t i = 0, flen = 0, cols = 0;
+  uint8_t hasLower = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    if (checkWs) {
+      const __m256i isWs = _mm256_or_si256(
+          _mm256_cmpeq_epi8(v, vSpace),
+          _mm256_and_si256(_mm256_cmpgt_epi8(v, vWsLo), _mm256_cmpgt_epi8(vWsHi, v)));
+      if (!_mm256_testz_si256(isWs, isWs)) return {0, 0, false, true};
+    }
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash));
+    const uint32_t lMask = (uint32_t)_mm256_movemask_epi8(isLo);
+    const uint32_t dMask = (uint32_t)_mm256_movemask_epi8(isDash);
+    cols += (size_t)pool_avx2::popcnt32(aMask);
+    if (lMask != 0u) hasLower = 1;
+    const __m256i vUp = _mm256_sub_epi8(v, _mm256_and_si256(isLo, v32));
+    if (dMask == 0u) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(fDst + flen), vUp);
+      flen += 32;
+    } else if (dMask != 0xFFFFFFFFu) {
+      // Safe: flen <= i and i + 32 <= n => flen + 32 <= n (INV-3).
+      flen += pool_avx2::compact32BytesAvx2(vUp, ~dMask, reinterpret_cast<uint8_t*>(fDst + flen));
+    }
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = src[i];
+    fDst[flen] = (char)up[ch];
+    flen += (size_t)(ch != '-');
+    const int8_t code = pLut[ch];
+    if (code >= 0) {
+      ++cols;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      hasLower = 1;
+    } else if (checkWs && ws[ch]) {
+      return {0, 0, false, true};
+    }
+  }
+  return {flen, cols, hasLower != 0, false};
+}
+
+template <bool WriteDel>
+__attribute__((target("avx2")))
+inline void tokeniseFlatBytesAvx2(const unsigned char* src, size_t n, size_t matchCols,
+                                  int8_t* tok, uint8_t* del,
+                                  const std::array<int8_t, 256>& pLut) noexcept {
+  __m256i vLutLo, vLutHi;
+  pool_avx2::loadUpperLutAvx2(pLut.data(), vLutLo, vLutHi);
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  const __m256i vZero = _mm256_setzero_si256();
+
+  size_t i = 0, col = 0;
+  int lower = 0;
+  while (i + 32 <= n && col + 32 <= matchCols) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash));
+
+    if (aMask == 0xFFFFFFFFu) {
+      const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(tok + col), res);
+      if constexpr (WriteDel) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(del + col), vZero);
+        if (lower > 0) {
+          del[col] = (uint8_t)(lower < 255 ? lower : 255);
+          lower = 0;
+        }
+      }
+      col += 32;
+      i += 32;
+      continue;
+    }
+
+    uint32_t lMask = 0u;
+    if constexpr (WriteDel) {
+      const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+      lMask = (uint32_t)_mm256_movemask_epi8(isLo);
+    }
+    if (aMask == 0u) {
+      if constexpr (WriteDel) {
+        lower += pool_avx2::popcnt32(lMask);
+        if (lower > 255) lower = 255;
+      }
+      i += 32;
+      continue;
+    }
+
+    const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+    const size_t outStart = col;
+    const size_t outN = pool_avx2::compact32BytesAvx2(res, aMask, reinterpret_cast<uint8_t*>(tok + outStart));
+    if constexpr (WriteDel) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(del + outStart), vZero);
+      const int firstA = pool_avx2::ctz32(aMask);
+      const int lastA = 31 - pool_avx2::clz32(aMask);
+      const uint32_t leadMask = (1u << firstA) - 1u;
+      const int totalLead = lower + pool_avx2::popcnt32(lMask & leadMask);
+      if (totalLead > 0) del[outStart] = (uint8_t)(totalLead < 255 ? totalLead : 255);
+      uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+      while (inner != 0u) {
+        const int b = pool_avx2::ctz32(inner);
+        const int nextA = pool_avx2::ctz32(aMask >> b) + b;
+        const uint32_t runMask = (1u << nextA) - (1u << b);
+        const int cnt = pool_avx2::popcnt32(lMask & runMask);
+        if (cnt > 0) {
+          const size_t outIdx = outStart + (size_t)pool_avx2::popcnt32(aMask & ((1u << nextA) - 1u));
+          del[outIdx] = (uint8_t)cnt;
+        }
+        inner &= ~((1u << nextA) - 1u);
+      }
+      const uint32_t trailMask = (lastA == 31) ? 0u : (~0u << (lastA + 1));
+      lower = pool_avx2::popcnt32(lMask & trailMask);
+    }
+    col = outStart + outN;
+    i += 32;
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = src[i];
+    const int8_t code = pLut[ch];
+    if (code >= 0) {
+      tok[col] = code;
+      if constexpr (WriteDel) del[col] = (uint8_t)(lower < 255 ? lower : 255);
+      ++col;
+      lower = 0;
+    } else if constexpr (WriteDel) {
+      if ((unsigned)(ch - 'a') < 26u) ++lower;
+    }
+  }
+}
+
+__attribute__((target("avx2")))
+inline void tokeniseDirectAvx2(const unsigned char* src, size_t n, size_t matchCols, bool hasLower,
+                               int* tok, int* del, const std::array<int8_t, 256>& pLut) noexcept {
+  __m256i vLutLo, vLutHi;
+  pool_avx2::loadUpperLutAvx2(pLut.data(), vLutLo, vLutHi);
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+
+  alignas(32) int8_t tmpTok[32];
+  size_t i = 0, col = 0;
+  int lower = 0;
+  while (i + 32 <= n && col + 32 <= matchCols) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash));
+
+    if (aMask == 0xFFFFFFFFu) {
+      const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(tmpTok), res);
+      pool_avx2::widenI8ToI32Avx2(tmpTok, tok + col, 32);
+      if (hasLower) {
+        pool_avx2::fillInt32Avx2(del + col, 32, 0);
+        if (lower > 0) {
+          del[col] = lower < 255 ? lower : 255;
+          lower = 0;
+        }
+      }
+      col += 32;
+      i += 32;
+      continue;
+    }
+
+    uint32_t lMask = 0u;
+    if (hasLower) {
+      const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+      lMask = (uint32_t)_mm256_movemask_epi8(isLo);
+    }
+    if (aMask == 0u) {
+      if (hasLower) {
+        lower += pool_avx2::popcnt32(lMask);
+        if (lower > 255) lower = 255;
+      }
+      i += 32;
+      continue;
+    }
+
+    const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+    const size_t outStart = col;
+    const size_t outN = pool_avx2::compact32BytesAvx2(res, aMask, reinterpret_cast<uint8_t*>(tmpTok));
+    pool_avx2::widenI8ToI32Avx2(tmpTok, tok + outStart, outN);
+    if (hasLower) {
+      pool_avx2::fillInt32Avx2(del + outStart, outN, 0);
+      const int firstA = pool_avx2::ctz32(aMask);
+      const int lastA = 31 - pool_avx2::clz32(aMask);
+      const uint32_t leadMask = (1u << firstA) - 1u;
+      const int totalLead = lower + pool_avx2::popcnt32(lMask & leadMask);
+      if (totalLead > 0) del[outStart] = totalLead < 255 ? totalLead : 255;
+      uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+      while (inner != 0u) {
+        const int b = pool_avx2::ctz32(inner);
+        const int nextA = pool_avx2::ctz32(aMask >> b) + b;
+        const uint32_t runMask = (1u << nextA) - (1u << b);
+        const int cnt = pool_avx2::popcnt32(lMask & runMask);
+        if (cnt > 0) {
+          const size_t outIdx = outStart + (size_t)pool_avx2::popcnt32(aMask & ((1u << nextA) - 1u));
+          del[outIdx] = cnt;
+        }
+        inner &= ~((1u << nextA) - 1u);
+      }
+      const uint32_t trailMask = (lastA == 31) ? 0u : (~0u << (lastA + 1));
+      lower = pool_avx2::popcnt32(lMask & trailMask);
+    }
+    col = outStart + outN;
+    i += 32;
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = src[i];
+    const int8_t code = pLut[ch];
+    if (code >= 0) {
+      tok[col] = code;
+      if (hasLower) del[col] = lower < 255 ? lower : 255;
+      ++col;
+      lower = 0;
+    } else if (hasLower && (unsigned)(ch - 'a') < 26u) {
+      ++lower;
+    }
+  }
+}
+#endif
+
+inline FlatScanResult scanFlatBuffer(const unsigned char* src, size_t n, bool checkWs,
+                                     char* fDst,
+                                     const std::array<uint8_t, 256>& up,
+                                     const std::array<int8_t, 256>& pLut,
+                                     const std::array<uint8_t, 256>& ws) noexcept {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (n >= 32 && pool_avx2::hasAvx2() && upperLutIsAsciiOnly()) {
+    return scanFlatBufferAvx2(src, n, checkWs, fDst, up, pLut, ws);
+  }
+#endif
   size_t flen = 0;
   size_t cols = 0;
   uint8_t hasLower = 0;
@@ -282,6 +545,17 @@ inline FlatScanResult scanFlatOnly(std::string_view line, bool checkWs,
   return {flen, cols, hasLower != 0, false};
 }
 
+inline FlatScanResult scanFlatOnly(std::string_view line, bool checkWs,
+                                   std::vector<char>& flat,
+                                   const std::array<uint8_t, 256>& up,
+                                   const std::array<int8_t, 256>& pLut,
+                                   const std::array<uint8_t, 256>& ws) {
+  const size_t n = line.size();
+  if (flat.size() < n + 1) flat.resize(n + 1);
+  return scanFlatBuffer(reinterpret_cast<const unsigned char*>(line.data()), n, checkWs,
+                        flat.data(), up, pLut, ws);
+}
+
 inline void tokeniseDirect(std::string_view line, size_t matchCols, bool hasLower,
                            std::vector<int>& tokens, std::vector<int>& deletions,
                            const std::array<int8_t, 256>& pLut) {
@@ -292,6 +566,12 @@ inline void tokeniseDirect(std::string_view line, size_t matchCols, bool hasLowe
   int* del = deletions.data();
   const unsigned char* src = (const unsigned char*)line.data();
   const size_t n = line.size();
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (n >= 32 && matchCols >= 32 && pool_avx2::hasAvx2()) {
+    tokeniseDirectAvx2(src, n, matchCols, hasLower, tok, del, pLut);
+    return;
+  }
+#endif
   size_t col = 0;
   if (!hasLower) {
     size_t i = 0;
@@ -332,6 +612,19 @@ inline void tokeniseFlatBytes(std::string_view line, size_t matchCols, bool hasL
   if (matchCols == 0) return;
   const unsigned char* src = (const unsigned char*)line.data();
   const size_t n = line.size();
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (n >= 32 && matchCols >= 32 && pool_avx2::hasAvx2()) {
+    if (!hasLower) {
+      if (del) std::memset(del, 0, matchCols);
+      tokeniseFlatBytesAvx2<false>(src, n, matchCols, tok, nullptr, pLut);
+    } else if (del) {
+      tokeniseFlatBytesAvx2<true>(src, n, matchCols, tok, del, pLut);
+    } else {
+      tokeniseFlatBytesAvx2<false>(src, n, matchCols, tok, nullptr, pLut);
+    }
+    return;
+  }
+#endif
   size_t col = 0;
   if (!hasLower) {
     if (del) std::memset(del, 0, matchCols);
@@ -366,6 +659,162 @@ inline void tokeniseFlatBytes(std::string_view line, size_t matchCols, bool hasL
       ++lower;
     }
   }
+}
+
+// Shared L1-tiled 64-column parallel profile (+ if2 deletionMean) reduction directly over flat b.msa / b.deletionMatrix.
+inline void reduceBoltzProfileTiled(Batch& b, int R, int T, bool if2, bool usePar,
+                                    const std::vector<int>& chainOf, const std::vector<int>& chainRows) {
+  const size_t tStride = (size_t)T;
+  const int nTiles = (T + 63) / 64;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = pool_avx2::hasAvx2();
+#endif
+  auto accumTiles = [&](size_t tLo, size_t tHi, size_t) {
+    const int8_t* mBase = b.msa.data();
+    const uint8_t* dBase = b.deletionMatrix.data();
+    for (size_t tile = tLo; tile < tHi; ++tile) {
+      const int c0 = (int)tile * 64;
+      const int cw = std::min(64, T - c0);
+      uint32_t colCnt[64][32] = {};
+      uint64_t colDel[64] = {};
+      if (!if2) {
+        for (int r0 = 0; r0 < R; r0 += 255) {
+          const int rn = std::min(255, R - r0);
+          uint8_t b0[64][32] = {};
+          uint8_t b1[64][32] = {};
+          int r = 0;
+          for (; r + 2 <= rn; r += 2) {
+            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+            const int8_t* s1 = s0 + tStride;
+            for (int k = 0; k < cw; ++k) {
+              const unsigned v0 = (unsigned)(int)s0[k];
+              const unsigned v1 = (unsigned)(int)s1[k];
+              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+              if (v1 < (unsigned)RESTYPES) b1[k][v1] += 1;
+            }
+          }
+          if (r < rn) {
+            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+            for (int k = 0; k < cw; ++k) {
+              const unsigned v0 = (unsigned)(int)s0[k];
+              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+            }
+          }
+          for (int k = 0; k < cw; ++k) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+            if (useAvx2) {
+              pool_avx2::flushProfileDualBank32Avx2(b0[k], b1[k], colCnt[k]);
+              continue;
+            }
+#endif
+            for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j] + (uint32_t)b1[k][j];
+          }
+        }
+        for (int k = 0; k < cw; ++k) {
+          const int t = c0 + k;
+          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / R);
+          b.deletionMean[t] = 0.f;
+        }
+      } else {
+        int maxRowsTile = 0;
+        int colLim[64];
+        bool uniform = true;
+        for (int k = 0; k < cw; ++k) {
+          const int c = chainOf[c0 + k];
+          colLim[k] = c >= 0 ? chainRows[c] : 0;
+          if (colLim[k] > maxRowsTile) maxRowsTile = colLim[k];
+          if (colLim[k] != colLim[0]) uniform = false;
+        }
+        if (uniform && maxRowsTile > 0) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (cw >= 32 && useAvx2) {
+            pool_avx2::accumU8TileContig255Avx2(dBase + (size_t)c0, tStride, (size_t)maxRowsTile, cw, colDel);
+            for (int r0 = 0; r0 < maxRowsTile; r0 += 255) {
+              const int rn = std::min(255, maxRowsTile - r0);
+              uint8_t b0[64][32] = {};
+              uint8_t b1[64][32] = {};
+              int r = 0;
+              for (; r + 2 <= rn; r += 2) {
+                const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+                const int8_t* s1 = s0 + tStride;
+                for (int k = 0; k < cw; ++k) {
+                  const unsigned v0 = (unsigned)(int)s0[k];
+                  const unsigned v1 = (unsigned)(int)s1[k];
+                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                  if (v1 < (unsigned)RESTYPES) b1[k][v1] += 1;
+                }
+              }
+              if (r < rn) {
+                const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+                for (int k = 0; k < cw; ++k) {
+                  const unsigned v0 = (unsigned)(int)s0[k];
+                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                }
+              }
+              for (int k = 0; k < cw; ++k) pool_avx2::flushProfileDualBank32Avx2(b0[k], b1[k], colCnt[k]);
+            }
+          } else
+#endif
+          {
+            for (int r0 = 0; r0 < maxRowsTile; r0 += 255) {
+              const int rn = std::min(255, maxRowsTile - r0);
+              uint8_t b0[64][32] = {};
+              for (int r = 0; r < rn; ++r) {
+                const size_t off = (size_t)(r0 + r) * tStride + (size_t)c0;
+                const int8_t* s0 = mBase + off;
+                const uint8_t* dl = dBase + off;
+                for (int k = 0; k < cw; ++k) {
+                  const unsigned v0 = (unsigned)(int)s0[k];
+                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                  colDel[k] += dl[k];
+                }
+              }
+              for (int k = 0; k < cw; ++k) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+                if (useAvx2) { pool_avx2::flushProfileBank32Avx2(b0[k], colCnt[k]); continue; }
+#endif
+                for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j];
+              }
+            }
+          }
+        } else {
+          for (int r0 = 0; r0 < maxRowsTile; r0 += 255) {
+            const int rn = std::min(255, maxRowsTile - r0);
+            uint8_t b0[64][32] = {};
+            for (int r = 0; r < rn; ++r) {
+              const int rr = r0 + r;
+              const size_t off = (size_t)rr * tStride + (size_t)c0;
+              const int8_t* s0 = mBase + off;
+              const uint8_t* dl = dBase + off;
+              for (int k = 0; k < cw; ++k) {
+                if (rr < colLim[k]) {
+                  const unsigned v0 = (unsigned)(int)s0[k];
+                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                  colDel[k] += dl[k];
+                }
+              }
+            }
+            for (int k = 0; k < cw; ++k) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+              if (useAvx2) { pool_avx2::flushProfileBank32Avx2(b0[k], colCnt[k]); continue; }
+#endif
+              for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j];
+            }
+          }
+        }
+        for (int k = 0; k < cw; ++k) {
+          const int t = c0 + k;
+          const int c = chainOf[t];
+          if (c < 0) continue;
+          const int rows = chainRows[c];
+          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / rows);
+          b.deletionMean[t] = (float)((double)colDel[k] / rows);
+        }
+      }
+    }
+  };
+  if (usePar && nTiles >= 2) detail::parallelFor((size_t)nTiles, 1, accumTiles);
+  else accumTiles(0, (size_t)nTiles, 0);
 }
 
 }  // namespace boltz_detail
@@ -409,21 +858,10 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
         const RawItem& it = batch[i];
         const char* base = it.src == 2 ? wsArena.data() : srcStr.data();
         const unsigned char* s = (const unsigned char*)(base + it.off);
-        const size_t len = it.len;
         char* fDst = flatPool.data() + fOffsets[i];
-        size_t flen = 0, cols = 0;
-        uint8_t hasLower = 0, foundWs = 0;
-        const bool checkWs = it.maybeWs != 0;
-        for (size_t k = 0; k < len; ++k) {
-          const unsigned char ch = s[k];
-          fDst[flen] = (char)up[ch];
-          flen += (size_t)(ch != '-');
-          const int8_t code = pLut[ch];
-          if (code >= 0) ++cols;
-          else if ((unsigned)(ch - 'a') < 26u) hasLower = 1;
-          else if (checkWs && ws[ch]) { foundWs = 1; break; }
-        }
-        pres[i] = {foundWs ? 0ULL : boltz_detail::hashBytes(fDst, flen), flen, cols, hasLower, foundWs, fOffsets[i]};
+        const auto res = boltz_detail::scanFlatBuffer(s, it.len, it.maybeWs != 0, fDst, up, pLut, ws);
+        pres[i] = {res.foundWs ? 0ULL : boltz_detail::hashBytes(fDst, res.flen), res.flen, res.cols,
+                   (uint8_t)(res.hasLower ? 1 : 0), (uint8_t)(res.foundWs ? 1 : 0), fOffsets[i]};
       }
     };
     if (allowParallel && bn >= 256 && fOffsets[bn] >= (size_t)64 * 1024)
@@ -978,25 +1416,26 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
         if (k == 0) b.msa.assign(totalCells, MSA_GAP);
         else if (k == 1) b.msaMask.assign(totalCells, maskVal);
         else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
-        else b.msaPaired.assign(totalCells, 0);
+        else { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
       }
     });
   } else {
     b.msa.assign(totalCells, MSA_GAP);
     b.msaMask.assign(totalCells, allActive ? (uint8_t)1 : (uint8_t)0);
     b.deletionMatrix.assign(totalCells, 0);
-    if (!if2) b.msaPaired.assign(totalCells, 0);
+    if (!if2) { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
   }
 
+  const size_t tStride = (size_t)T;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = pool_avx2::hasAvx2();
+#endif
   if (if2) {
     std::vector<int> chainRows(C, 0);
     for (int c = 0; c < C; ++c) chainRows[c] = std::min(depth[c], R);
-    // Transposed [RESTYPES][T] counts keep per-residue-class updates contiguous and cache-friendly.
-    std::vector<int> counts((size_t)RESTYPES * (size_t)T, 0);
+    std::vector<int> counts((size_t)RESTYPES * tStride, 0);
     std::vector<uint64_t> delSums((size_t)T, 0);
-    const size_t tStride = (size_t)T;
 
-    // Row 0 (query row)
     if (R > 0) {
       int8_t* mRow = b.msa.data();
       uint8_t* mkRow = allActive ? nullptr : b.msaMask.data();
@@ -1015,7 +1454,6 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
       }
     }
 
-    // Track per-chain gap rows within [1, chainRows[c]) for inactive/out-of-bounds cells.
     auto workerIf2 = [&](int rBegin, int rEnd, int* cntData, uint64_t* dsData, int* runCounted) {
       int* gapRow = cntData + (size_t)MSA_GAP * tStride;
       for (int r = rBegin; r < rEnd; ++r) {
@@ -1048,10 +1486,12 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
             int8_t* mDst = mRow + run.tStart;
             uint8_t* dDst = dRow + run.tStart;
             if (!countRow) {
-              for (int i = 0; i < avail; ++i) {
-                mDst[i] = (int8_t)srcTok[col0 + i];
-                if (i < delAvail) dDst[i] = (uint8_t)std::min(srcDel[col0 + i], 255);
-              }
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+              if (avail >= 32 && useAvx2) pool_avx2::narrowI32ToI8TruncAvx2(srcTok + col0, mDst, (size_t)avail);
+              else
+#endif
+                for (int i = 0; i < avail; ++i) mDst[i] = (int8_t)srcTok[col0 + i];
+              for (int i = 0; i < delAvail; ++i) dDst[i] = (uint8_t)std::min(srcDel[col0 + i], 255);
             } else {
               int* cntBase = cntData + (size_t)run.tStart;
               uint64_t* dsBase = dsData + (size_t)run.tStart;
@@ -1111,14 +1551,11 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
 
     int* cntData = counts.data();
     int* gapRow = cntData + (size_t)MSA_GAP * tStride;
-    // Add gap counts from skipped gap rows on active runs and from inactive tokens with chainOf[t] >= 0.
     for (size_t ri = 0; ri < runs.size(); ++ri) {
       const TokenRun& run = runs[ri];
       if (run.active) {
         const int g = runCounted[ri];
-        if (g > 0) {
-          for (int t = run.tStart; t < run.tEnd; ++t) gapRow[t] += g;
-        }
+        if (g > 0) for (int t = run.tStart; t < run.tEnd; ++t) gapRow[t] += g;
       } else {
         for (int t = run.tStart; t < run.tEnd; ++t) {
           const int c = chainOf[t];
@@ -1137,11 +1574,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
     return true;
   }
 
-  // the profile over every row (a one-hot mean, the gap its own class); the deletion mean zero
-  std::vector<int> counts((size_t)RESTYPES * (size_t)T, 0);
-  const size_t tStride = (size_t)T;
-
-  // Row 0 (query row)
+  std::vector<int> counts((size_t)RESTYPES * tStride, 0);
   if (R > 0) {
     int* cntData = counts.data();
     int* gapRow = cntData + (size_t)MSA_GAP * tStride;
@@ -1163,7 +1596,6 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
     }
   }
 
-  // Accumulate per-run gap row counts instead of incrementing counts on every gap cell.
   auto workerBoltz = [&](int rBegin, int rEnd, int* cntData, int* runGapRows) {
     int* gapRow = cntData + (size_t)MSA_GAP * tStride;
     for (int r = rBegin; r < rEnd; ++r) {
@@ -1180,7 +1612,13 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
         const int len = run.tEnd - run.tStart;
         if (mkRow) std::memset(mkRow + run.tStart, 1, (size_t)len);
         const int fv = (int)fRow[c];
-        if (fv) std::fill_n(prRow + run.tStart, len, fv);
+        if (fv) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (len >= 16 && useAvx2) pool_avx2::fillInt32Avx2(prRow + run.tStart, (size_t)len, fv);
+          else
+#endif
+            std::fill_n(prRow + run.tStart, len, fv);
+        }
         const int s = pRow[c];
         if (s < 0 || !msa[c]) {
           ++runGapRows[ri];
@@ -1194,10 +1632,21 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
           const int avail = col0 < tokSz ? std::min(len, tokSz - col0) : 0;
           int8_t* mDst = mRow + run.tStart;
           int* cntBase = cntData + (size_t)run.tStart;
-          for (int i = 0; i < avail; ++i) {
-            const int8_t mv = (int8_t)srcTok[col0 + i];
-            mDst[i] = mv;
-            if ((unsigned)(int)mv < (unsigned)RESTYPES) cntBase[(size_t)(int)mv * tStride + (size_t)i] += 1;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (avail >= 32 && useAvx2) {
+            pool_avx2::narrowI32ToI8TruncAvx2(srcTok + col0, mDst, (size_t)avail);
+            for (int i = 0; i < avail; ++i) {
+              const unsigned mv = (unsigned)(int)mDst[i];
+              if (mv < (unsigned)RESTYPES) cntBase[(size_t)mv * tStride + (size_t)i] += 1;
+            }
+          } else
+#endif
+          {
+            for (int i = 0; i < avail; ++i) {
+              const int8_t mv = (int8_t)srcTok[col0 + i];
+              mDst[i] = mv;
+              if ((unsigned)(int)mv < (unsigned)RESTYPES) cntBase[(size_t)(int)mv * tStride + (size_t)i] += 1;
+            }
           }
           for (int i = avail; i < len; ++i) gapRow[run.tStart + i] += 1;
         } else {
@@ -1237,9 +1686,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
   for (size_t ri = 0; ri < runs.size(); ++ri) {
     const TokenRun& run = runs[ri];
     const int g = run.active ? runGapRows[ri] : (R - 1);
-    if (g > 0) {
-      for (int t = run.tStart; t < run.tEnd; ++t) gapRow[t] += g;
-    }
+    if (g > 0) for (int t = run.tStart; t < run.tEnd; ++t) gapRow[t] += g;
   }
 
   for (int t = 0; t < T; ++t) {
@@ -1490,17 +1937,20 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
         if (k == 0) b.msa.assign(totalCells, MSA_GAP);
         else if (k == 1) b.msaMask.assign(totalCells, maskVal);
         else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
-        else b.msaPaired.assign(totalCells, 0);
+        else { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
       }
     });
   } else {
     b.msa.assign(totalCells, MSA_GAP);
     b.msaMask.assign(totalCells, allActive ? (uint8_t)1 : (uint8_t)0);
     b.deletionMatrix.assign(totalCells, 0);
-    if (!if2) b.msaPaired.assign(totalCells, 0);
+    if (!if2) { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
   }
 
   const size_t tStride = (size_t)T;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = pool_avx2::hasAvx2();
+#endif
   // Scatter flat byte rows into b.msa / b.deletionMatrix / b.msaPaired in parallel with contiguous memcpy.
   if (R > 0) {
     int8_t* mRow = b.msa.data();
@@ -1533,7 +1983,13 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
         if (mkRow) std::memset(mkRow + run.tStart, 1, (size_t)len);
         if (prRow) {
           const int fv = (int)fRow[c];
-          if (fv) std::fill_n(prRow + run.tStart, len, fv);
+          if (fv) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+            if (len >= 16 && useAvx2) pool_avx2::fillInt32Avx2(prRow + run.tStart, (size_t)len, fv);
+            else
+#endif
+              std::fill_n(prRow + run.tStart, len, fv);
+          }
         }
         const int s = pRow[c];
         if (s < 0 || !msa[c]) continue;
@@ -1566,104 +2022,9 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
     else scatterRange(0, (size_t)(R - 1), 0);
   }
 
-  // L1-tiled 64-column parallel profile (+ deletionMean for if2) directly over flat b.msa / b.deletionMatrix.
   std::vector<int> chainRows(C, 0);
   if (if2) for (int c = 0; c < C; ++c) chainRows[c] = std::min(depth[c], R);
-  const int nTiles = (T + 63) / 64;
-  auto accumTiles = [&](size_t tLo, size_t tHi, size_t) {
-    const int8_t* mBase = b.msa.data();
-    const uint8_t* dBase = b.deletionMatrix.data();
-    for (size_t tile = tLo; tile < tHi; ++tile) {
-      const int c0 = (int)tile * 64;
-      const int cw = std::min(64, T - c0);
-      uint32_t colCnt[64][32] = {};
-      uint64_t colDel[64] = {};
-      if (!if2) {
-        for (int r0 = 0; r0 < R; r0 += 255) {
-          const int rn = std::min(255, R - r0);
-          uint8_t b0[64][32] = {};
-          uint8_t b1[64][32] = {};
-          int r = 0;
-          for (; r + 2 <= rn; r += 2) {
-            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
-            const int8_t* s1 = s0 + tStride;
-            for (int k = 0; k < cw; ++k) {
-              const unsigned v0 = (unsigned)(int)s0[k];
-              const unsigned v1 = (unsigned)(int)s1[k];
-              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
-              if (v1 < (unsigned)RESTYPES) b1[k][v1] += 1;
-            }
-          }
-          if (r < rn) {
-            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
-            for (int k = 0; k < cw; ++k) {
-              const unsigned v0 = (unsigned)(int)s0[k];
-              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
-            }
-          }
-          for (int k = 0; k < cw; ++k)
-            for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j] + (uint32_t)b1[k][j];
-        }
-        for (int k = 0; k < cw; ++k) {
-          const int t = c0 + k;
-          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / R);
-          b.deletionMean[t] = 0.f;
-        }
-      } else {
-        int maxRowsTile = 0;
-        int colLim[64];
-        bool uniform = true;
-        for (int k = 0; k < cw; ++k) {
-          const int c = chainOf[c0 + k];
-          colLim[k] = c >= 0 ? chainRows[c] : 0;
-          if (colLim[k] > maxRowsTile) maxRowsTile = colLim[k];
-          if (colLim[k] != colLim[0]) uniform = false;
-        }
-        for (int r0 = 0; r0 < maxRowsTile; r0 += 255) {
-          const int rn = std::min(255, maxRowsTile - r0);
-          uint8_t b0[64][32] = {};
-          if (uniform) {
-            for (int r = 0; r < rn; ++r) {
-              const size_t off = (size_t)(r0 + r) * tStride + (size_t)c0;
-              const int8_t* s0 = mBase + off;
-              const uint8_t* dl = dBase + off;
-              for (int k = 0; k < cw; ++k) {
-                const unsigned v0 = (unsigned)(int)s0[k];
-                if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
-                colDel[k] += dl[k];
-              }
-            }
-          } else {
-            for (int r = 0; r < rn; ++r) {
-              const int rr = r0 + r;
-              const size_t off = (size_t)rr * tStride + (size_t)c0;
-              const int8_t* s0 = mBase + off;
-              const uint8_t* dl = dBase + off;
-              for (int k = 0; k < cw; ++k) {
-                if (rr < colLim[k]) {
-                  const unsigned v0 = (unsigned)(int)s0[k];
-                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
-                  colDel[k] += dl[k];
-                }
-              }
-            }
-          }
-          for (int k = 0; k < cw; ++k)
-            for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j];
-        }
-        for (int k = 0; k < cw; ++k) {
-          const int t = c0 + k;
-          const int c = chainOf[t];
-          if (c < 0) continue;
-          const int rows = chainRows[c];
-          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / rows);
-          b.deletionMean[t] = (float)((double)colDel[k] / rows);
-        }
-      }
-    }
-  };
-  if (usePar && nTiles >= 2) detail::parallelFor((size_t)nTiles, 1, accumTiles);
-  else accumTiles(0, (size_t)nTiles, 0);
+  boltz_detail::reduceBoltzProfileTiled(b, R, T, if2, usePar, chainOf, chainRows);
   return true;
 }
 

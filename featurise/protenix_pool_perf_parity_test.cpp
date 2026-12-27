@@ -318,6 +318,85 @@ void runParitySuite(std::ostream& fp) {
     Hasher h; h.batchMsa(b);
     fp << "crop_8192 " << std::hex << h.h << std::dec << "\n";
   }
+
+  // 9. Exhaustive 0..255 byte-bijection, width boundary (31..65), and 32B-crossing insertion runs
+  {
+    auto refFused = [](std::string_view sv, int cols, const std::array<int8_t, 256>& lut,
+                       std::vector<uint8_t>& mRow, std::vector<uint8_t>& dRow,
+                       std::vector<std::pair<int, int>>& rowDels, bool& isAmbig, bool& hasDel) {
+      mRow.assign((size_t)cols, 0);
+      dRow.assign((size_t)cols, 0);
+      rowDels.clear();
+      int col = 0, ins = 0;
+      isAmbig = false; hasDel = false;
+      for (unsigned char ch : sv) {
+        const int8_t tag = lut[ch];
+        if ((uint8_t)tag < 32u) {
+          if (col < cols) {
+            mRow[(size_t)col] = (uint8_t)tag;
+            dRow[(size_t)col] = (uint8_t)(ins < 127 ? ins : 127);
+            if (ins) { hasDel = true; rowDels.emplace_back(col, ins); }
+          }
+          ++col; ins = 0;
+        } else if (tag == -1) {
+          ++ins;
+        } else if (tag >= 32) {
+          isAmbig = true;
+          if (col < cols) {
+            mRow[(size_t)col] = (uint8_t)(tag - 32);
+            dRow[(size_t)col] = (uint8_t)(ins < 127 ? ins : 127);
+            if (ins) { hasDel = true; rowDels.emplace_back(col, ins); }
+          }
+          ++col; ins = 0;
+        } else {
+          isAmbig = true; ++ins;
+        }
+      }
+      if (col != cols) isAmbig = true;
+    };
+    std::string allBytes;
+    allBytes.reserve(256 + 128);
+    for (int b = 0; b < 256; ++b) allBytes.push_back((char)(unsigned char)b);
+    allBytes += "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIKLMNPQRSTVWY-";
+    const std::string rows[] = {
+      allBytes,
+      std::string(31, 'a') + std::string(32, 'A') + std::string(33, 'z') + std::string(33, 'C'),
+      std::string(127, 'a') + "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY" + std::string(128, 'b') + "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+      std::string(256, 'x') + "ACDEFGHIKLMNPQRSTVWY-BZUJO-ACDEFGHIKLMNPQRSTVWY" + std::string(300, 'q') + "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+      std::string(65, 'A'),
+      std::string(32, '-'),
+      std::string(33, 'A') + "." + std::string(33, 'G'),
+    };
+    const std::array<int8_t, 256>* luts[] = {
+      &lf::detail::pxFusedProtLut(), &lf::detail::pxFusedRnaLut(), &lf::detail::pxFusedDnaLut()
+    };
+    for (const auto* lut : luts) {
+      for (const auto& sv : rows) {
+        const int exactCols = lf::detail::pxCountCols(sv, *lut);
+        int refCols = 0;
+        for (unsigned char c : sv) if ((*lut)[c] >= 0) ++refCols;
+        assert(exactCols == refCols);
+        for (int cols : {0, 1, 31, 32, 33, exactCols, exactCols + 5, std::max(0, exactCols - 3)}) {
+          std::vector<uint8_t> mRef, dRef, mGot((size_t)cols, 0xCC), dGot((size_t)cols, 0xCC);
+          std::vector<std::pair<int, int>> rdRef, rdGot;
+          bool ambRef = false, hdRef = false, ambGot = false, hdGot = false;
+          refFused(sv, cols, *lut, mRef, dRef, rdRef, ambRef, hdRef);
+          lf::detail::pxFusedFeaturizeRow(sv, cols, *lut,
+                                          cols ? mGot.data() : nullptr,
+                                          cols ? dGot.data() : nullptr,
+                                          &rdGot, ambGot, hdGot);
+          assert(mGot == mRef && dGot == dRef && rdGot == rdRef && ambGot == ambRef && hdGot == hdRef);
+        }
+      }
+    }
+    // pxFirstLower & pxExtractKey across all 256 bytes
+    std::string scratch;
+    bool copied = false;
+    auto key = lf::detail::pxExtractKey(allBytes, scratch, copied);
+    std::string refKey;
+    for (unsigned char c : allBytes) if (c < 'a' || c > 'z') refKey.push_back((char)c);
+    assert(copied && key == refKey);
+  }
 }
 
 void runBench() {

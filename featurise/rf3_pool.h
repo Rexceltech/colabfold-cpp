@@ -35,6 +35,7 @@
 #include "chai_pool.h"
 #include "jsmath.h"
 #include "msa.h"
+#include "pool_avx2.h"
 
 namespace lf {
 
@@ -76,6 +77,11 @@ inline const std::array<int8_t, 256>& rnaLut() {
 }
 
 inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 256>& pLut) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (e > s && (size_t)(e - s) >= 32 && pool_avx2::hasAvx2()) {
+    return (int)pool_avx2::countAlignedUpperDashAvx2(s, (size_t)(e - s));
+  }
+#endif
   int w = 0;
   for (const char* p = s; p < e; ++p) {
     if (pLut[(unsigned char)*p] >= 0) ++w;
@@ -83,11 +89,136 @@ inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 2
   return w;
 }
 
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+template <class MsaT, class InsT>
+__attribute__((target("avx2")))
+inline bool parseRowIntoAvx2(const char* s, const char* e, const std::array<int8_t, 256>& pLut,
+                             const std::array<int8_t, 256>& tLut, MsaT* mRow, InsT* iRow,
+                             int curW, int& outCol) noexcept {
+  const bool sameLut = (&pLut == &tLut);
+  __m256i vLutLo, vLutHi;
+  pool_avx2::loadUpperLutAvx2(tLut.data(), vLutLo, vLutHi);
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)tLut[(unsigned char)'-']);
+  const __m256i vZero = _mm256_setzero_si256();
+
+  constexpr bool kByteOut = std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>;
+  alignas(32) int8_t tmpM[32];
+  alignas(32) uint8_t tmpI[32];
+
+  int col = 0, lower = 0;
+  const char* p = s;
+  while (p + 32 <= e && col + 32 <= curW) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash));
+
+    if (aMask == 0xFFFFFFFFu) {
+      const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+      if constexpr (kByteOut) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), res);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(iRow + col), vZero);
+        if (lower > 0) {
+          iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
+          lower = 0;
+        }
+      } else {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmpM), res);
+        pool_avx2::widenI8ToI32Avx2(tmpM, mRow + col, 32);
+        pool_avx2::fillInt32Avx2(iRow + col, 32, 0);
+        if (lower > 0) {
+          iRow[col] = lower < 255 ? lower : 255;
+          lower = 0;
+        }
+      }
+      col += 32;
+      p += 32;
+      continue;
+    }
+
+    const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+    const uint32_t lMask = (uint32_t)_mm256_movemask_epi8(isLo);
+    if (aMask == 0u) {
+      lower += pool_avx2::popcnt32(lMask);
+      if (lower > 255) lower = 255;
+      p += 32;
+      continue;
+    }
+
+    const __m256i res = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+    int8_t* mDst = nullptr;
+    uint8_t* iDst = nullptr;
+    if constexpr (kByteOut) {
+      mDst = mRow + col;
+      iDst = iRow + col;
+    } else {
+      mDst = tmpM;
+      iDst = tmpI;
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(iDst), vZero);
+    const size_t outN = pool_avx2::compact32BytesAvx2(res, aMask, reinterpret_cast<uint8_t*>(mDst));
+
+    const int firstA = pool_avx2::ctz32(aMask);
+    const int lastA = 31 - pool_avx2::clz32(aMask);
+    const uint32_t leadMask = (1u << firstA) - 1u;
+    const int totalLead = lower + pool_avx2::popcnt32(lMask & leadMask);
+    if (totalLead > 0) iDst[0] = (uint8_t)(totalLead < 255 ? totalLead : 255);
+    uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+    while (inner != 0u) {
+      const int b = pool_avx2::ctz32(inner);
+      const int nextA = pool_avx2::ctz32(aMask >> b) + b;
+      const uint32_t runMask = (1u << nextA) - (1u << b);
+      const int cnt = pool_avx2::popcnt32(lMask & runMask);
+      if (cnt > 0) {
+        const size_t outIdx = (size_t)pool_avx2::popcnt32(aMask & ((1u << nextA) - 1u));
+        iDst[outIdx] = (uint8_t)cnt;
+      }
+      inner &= ~((1u << nextA) - 1u);
+    }
+    const uint32_t trailMask = (lastA == 31) ? 0u : (~0u << (lastA + 1));
+    lower = pool_avx2::popcnt32(lMask & trailMask);
+
+    if constexpr (!kByteOut) {
+      pool_avx2::widenI8ToI32Avx2(tmpM, mRow + col, outN);
+      pool_avx2::widenU8ToI32Avx2(tmpI, iRow + col, outN);
+    }
+    col += (int)outN;
+    p += 32;
+  }
+
+  for (; p < e; ++p) {
+    const unsigned char ch = (unsigned char)*p;
+    const int8_t pcode = pLut[ch];
+    if (pcode >= 0) {
+      if (col >= curW) { outCol = col + 1; return false; }
+      mRow[col] = (MsaT)(sameLut ? pcode : tLut[ch]);
+      iRow[col] = (InsT)(lower < 255 ? lower : 255);
+      ++col;
+      lower = 0;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      ++lower;
+    }
+  }
+  outCol = col;
+  return true;
+}
+#endif
+
 template <class MsaT, class InsT>
 inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 256>& pLut,
                          const std::array<int8_t, 256>& tLut, MsaT* mRow, InsT* iRow, int curW, int& outCol) {
   if (s == e) { outCol = 0; return true; }
   while (e > s && (e[-1] == '\n' || e[-1] == '\r')) --e;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if ((size_t)(e - s) >= 32 && curW >= 32 && pool_avx2::hasAvx2()) {
+    return parseRowIntoAvx2(s, e, pLut, tLut, mRow, iRow, curW, outCol);
+  }
+#endif
   const bool sameLut = (&pLut == &tLut);
   int col = 0, lower = 0;
   const char* p = s;
@@ -170,6 +301,9 @@ inline void scanA3mRecords(std::string_view text, bool isPaired, size_t limit,
     pos = (size_t)((const char*)nl - data) + 1;
   }
   int64_t r = 0;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = pool_avx2::hasAvx2();
+#endif
   while (pos < total && out.size() < limit) {
     const void* hnl = std::memchr(data + pos, '\n', total - pos);
     const size_t seqBegin = hnl ? (size_t)((const char*)hnl - data) + 1 : total;
@@ -180,10 +314,18 @@ inline void scanA3mRecords(std::string_view text, bool isPaired, size_t limit,
       scan = (size_t)((const char*)snl - data) + 1;
     }
     const size_t seqEnd = scan;
+    const size_t seqLen = seqEnd - seqBegin;
     if (isPaired) {
       bool hasUpper = false;
-      for (size_t i = seqBegin; i < seqEnd; ++i) {
-        if ((unsigned)((unsigned char)data[i] - 'A') < 26u) { hasUpper = true; break; }
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+      if (seqLen >= 32 && useAvx2) {
+        hasUpper = pool_avx2::hasUpperAvx2(data + seqBegin, seqLen);
+      } else
+#endif
+      {
+        for (size_t i = seqBegin; i < seqEnd; ++i) {
+          if ((unsigned)((unsigned char)data[i] - 'A') < 26u) { hasUpper = true; break; }
+        }
       }
       if (hasUpper) {
         hadPaired = true;
@@ -191,8 +333,15 @@ inline void scanA3mRecords(std::string_view text, bool isPaired, size_t limit,
       }
     } else if (!(hadPaired && r == 0)) {
       bool nonEmpty = false;
-      for (size_t i = seqBegin; i < seqEnd; ++i) {
-        if (!detail::isWsChar((unsigned char)data[i])) { nonEmpty = true; break; }
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+      if (seqLen >= 32 && useAvx2) {
+        nonEmpty = pool_avx2::hasNonWsAvx2(data + seqBegin, seqLen);
+      } else
+#endif
+      {
+        for (size_t i = seqBegin; i < seqEnd; ++i) {
+          if (!detail::isWsChar((unsigned char)data[i])) { nonEmpty = true; break; }
+        }
       }
       if (nonEmpty) out.push_back({seqBegin, seqEnd, -1});
     }
@@ -555,6 +704,14 @@ inline bool computeSharedCompactRanks(const std::vector<uint32_t>& taxA,
 
 template <class T>
 inline int countEqualRow(const T* a, const T* b, int w) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if constexpr (sizeof(T) == 1) {
+    if (w >= 32 && pool_avx2::hasAvx2()) {
+      return pool_avx2::countEqualBytesAvx2(reinterpret_cast<const uint8_t*>(a),
+                                            reinterpret_cast<const uint8_t*>(b), (size_t)w);
+    }
+  }
+#endif
   int same = 0;
   for (int k = 0; k < w; ++k) same += (a[k] == b[k]);
   return same;
@@ -562,6 +719,13 @@ inline int countEqualRow(const T* a, const T* b, int w) {
 
 template <class T>
 inline bool isAllGapRow(const T* row, int w) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if constexpr (sizeof(T) == 1) {
+    if (w >= 32 && pool_avx2::hasAvx2()) {
+      return !pool_avx2::hasNonByteAvx2(reinterpret_cast<const uint8_t*>(row), (size_t)w, (uint8_t)MSA_GAP);
+    }
+  }
+#endif
   for (int k = 0; k < w; ++k) if (row[k] != (T)MSA_GAP) return false;
   return true;
 }
@@ -1168,7 +1332,7 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   if (totalCells >= (size_t)262144) {
     detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
       for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) b.msaPaired.assign(totalCells, 0);
+        if (k == 0) { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
         else if (k == 1) b.msa.assign(totalCells, MSA_GAP);
         else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
         else initMask();
@@ -1177,7 +1341,8 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   } else {
     b.msa.assign(totalCells, MSA_GAP);
     b.deletionMatrix.assign(totalCells, 0);
-    b.msaPaired.assign(totalCells, 0);
+    b.msaPaired.clear();
+    b.msaPaired.resize(totalCells);
     initMask();
   }
   for (int t = 0; t < T; ++t) {
@@ -1238,6 +1403,9 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     const bool useContig = contiguous && c0 >= 0;
     const bool useDel32 = (uint64_t)mRows * 255ULL <= (uint64_t)std::numeric_limits<uint32_t>::max();
     const bool inRange = m.msaInRange;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+    const bool useAvx2 = pool_avx2::hasAvx2();
+#endif
 
     // For homomers sharing (entity, selCols), skip re-accumulating profile/deletion stats.
     const EntStatsCache* cached = nullptr;
@@ -1266,13 +1434,23 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
       if (useContig) {
         std::memcpy(mDst + t0, mSrc + c0, (size_t)nSel);
         std::memcpy(dDst + t0, iSrc + c0, (size_t)nSel);
-        if (pDst) std::fill(pDst + t0, pDst + t0 + nSel, 1);
+        if (pDst) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (nSel >= 16 && useAvx2) pool_avx2::fillInt32Avx2(pDst + t0, (size_t)nSel, 1);
+          else
+#endif
+            std::fill(pDst + t0, pDst + t0 + nSel, 1);
+        }
         if (dstCounts) {
           ++dstLive;
           const int8_t* ms = mSrc + c0;
           const uint8_t* is = iSrc + c0;
           if (useDel32) {
-            for (int i = 0; i < nSel; ++i) dstDel32[i] += is[i];
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+            if (nSel >= 32 && useAvx2) pool_avx2::addU8ToU32Avx2(is, dstDel32, (size_t)nSel);
+            else
+#endif
+              for (int i = 0; i < nSel; ++i) dstDel32[i] += is[i];
           } else {
             for (int i = 0; i < nSel; ++i) dstDel64[i] += is[i];
           }

@@ -29,6 +29,7 @@
 #include <tuple>
 #include "jsmath.h"
 #include "featurise.h"   // (standardComponentTexts, in tables.inc, which featurise.h includes inside lf)
+#include "pool_avx2.h"
 
 namespace lf::bioemu2 {
 
@@ -659,6 +660,11 @@ inline void checkRowWidth(const Chain& chain, size_t row, size_t width) {
                              + std::to_string(chain.sequence.size()));
 }
 inline size_t alignedWidth(std::string_view row) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (row.size() >= 32 && lf::pool_avx2::hasAvx2()) {
+    return lf::pool_avx2::countNonLowerAvx2(row.data(), row.size());
+  }
+#endif
   size_t w = row.size();
   for (char c : row) if (a3mInsertion(c)) --w;
   return w;
@@ -682,6 +688,11 @@ inline bool eqUpperQuery(std::string_view raw, std::string_view target) {
   return j == target.size();
 }
 inline bool hasNonGap(std::string_view row) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (row.size() >= 32 && lf::pool_avx2::hasAvx2()) {
+    return lf::pool_avx2::hasNonByteAvx2(reinterpret_cast<const uint8_t*>(row.data()), row.size(), (uint8_t)'-');
+  }
+#endif
   for (char c : row) if (c != '-') return true;
   return false;
 }
@@ -735,13 +746,87 @@ struct PackedMsa {
     delOff.push_back(0);
     dels.reserve((size_t)estRows * 4);
   }
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  __attribute__((target("avx2")))
+  void appendEncodedAvx2(const char* src, size_t n, int8_t* dst, int& col, int& count, size_t& outIdx) {
+    const auto& lut = protCodeLut();
+    __m256i vLutLo, vLutHi;
+    lf::pool_avx2::loadUpperLutAvx2(lut.data(), vLutLo, vLutHi);
+    const __m256i vLo = _mm256_set1_epi8('A' - 1);
+    const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+    const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+    const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+    const __m256i vDash = _mm256_set1_epi8('-');
+    const __m256i vGap = _mm256_set1_epi8((char)GAP);
+
+    size_t i = 0;
+    while (i + 32 <= n && col + 32 <= width) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+      const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+      const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+      const __m256i isAl = _mm256_or_si256(isUp, isDash);
+      const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+      // Break immediately to scalar on any invalid MSA char so exact first-bad-char semantics hold.
+      if ((uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isAl, isLo)) != 0xFFFFFFFFu) break;
+
+      const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(isAl);
+      if (aMask == 0xFFFFFFFFu) {
+        if (count > 0) {
+          dels.emplace_back(col, count);
+          count = 0;
+        }
+        const __m256i res = lf::pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col), res);
+        col += 32;
+        i += 32;
+        continue;
+      }
+      if (aMask == 0u) {
+        count += 32;
+        i += 32;
+        continue;
+      }
+
+      const __m256i res = lf::pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+      const int outStart = col;
+      const size_t outN = lf::pool_avx2::compact32BytesAvx2(res, aMask, reinterpret_cast<uint8_t*>(dst + outStart));
+
+      const int firstA = lf::pool_avx2::ctz32(aMask);
+      const int lastA = 31 - lf::pool_avx2::clz32(aMask);
+      const int totalLead = count + firstA;
+      if (totalLead > 0) dels.emplace_back(outStart, totalLead);
+      uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~((1u << firstA) - 1u));
+      while (inner != 0u) {
+        const int b = lf::pool_avx2::ctz32(inner);
+        const int nextA = lf::pool_avx2::ctz32(aMask >> b) + b;
+        const int cnt = nextA - b;
+        const int colIdx = outStart + lf::pool_avx2::popcnt32(aMask & ((1u << nextA) - 1u));
+        dels.emplace_back(colIdx, cnt);
+        inner &= ~((1u << nextA) - 1u);
+      }
+      count = 31 - lastA;
+      col = outStart + (int)outN;
+      i += 32;
+    }
+    outIdx = i;
+  }
+#endif
   void appendEncoded(std::string_view raw, const Chain& chain, size_t errRow, int* deferredBadChar = nullptr) {
     const auto& lut = protCodeLut();
     const size_t base = res.size();
     res.resize(base + (size_t)width);
     int8_t* dst = res.data() + base;
     int col = 0, count = 0;
-    for (unsigned char c : raw) {
+    size_t i = 0;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+    if (raw.size() >= 32 && width >= 32 && lf::pool_avx2::hasAvx2()) {
+      appendEncodedAvx2(raw.data(), raw.size(), dst, col, count, i);
+    }
+#endif
+    const char* src = raw.data();
+    const size_t n = raw.size();
+    for (; i < n; ++i) {
+      const unsigned char c = (unsigned char)src[i];
       if (a3mInsertion((char)c)) { ++count; continue; }
       if (count) { dels.emplace_back(col, count); count = 0; }
       const int8_t code = lut[c];
@@ -975,11 +1060,24 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     chainDense[c] = dense ? 1 : 0;
   }
   const size_t ST = (size_t)S * (size_t)T;
-  std::vector<int> msa(ST, GAP), paired(ST, 0), hasDeletion(ST, 0);
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = lf::pool_avx2::hasAvx2();
+#endif
+  bool coversAll = (T == 0) || (nChains > 0 && info[0].from == 0 && info.back().to == T);
+  for (int c = 1; coversAll && c < nChains; ++c) {
+    if (info[c].from != info[c - 1].to) coversAll = false;
+  }
+  std::vector<int> msa;
+  if (coversAll) {
+    msa.resize(ST);
+  } else {
+    msa.assign(ST, GAP);
+  }
+  std::vector<int> paired(ST), hasDeletion(ST);
   std::vector<float> value(ST, 0.f);
   std::vector<double> delSum((size_t)T, 0.0);
-  std::vector<int> counts((size_t)T * NUM_TOKENS, 0);
-  // Row-major scatter fused with bit-exact deletionMean (strict s = 0..S-1 order) and profile accumulation.
+  // Row-major scatter with bit-exact deletionMean (strict s = 0..S-1 order); profile is reduced separately
+  // per chain in L1D-resident 64-col x 255-row tiles directly over compact int8_t pm.res.
   for (int s = 0; s < S; ++s) {
     const size_t sOff = (size_t)s * (size_t)T;
     const int* pRow = pairing.data() + (size_t)s * (size_t)nChains;
@@ -990,26 +1088,41 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     float* vDst = value.data() + sOff;
     for (int c = 0; c < nChains; ++c) {
       const int from = info[c].from, to = info[c].to;
+      const int span = to - from;
       const int qVal = (int)qRow[c];
-      if (qVal) for (int t = from; t < to; ++t) pDst[t] = qVal;
+      if (qVal && span > 0) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+        if (span >= 16 && useAvx2) lf::pool_avx2::fillInt32Avx2(pDst + from, (size_t)span, qVal);
+        else
+#endif
+          for (int t = from; t < to; ++t) pDst[t] = qVal;
+      }
       const int k = pRow[c];
       if (k == -1) {
-        // mDst is pre-filled with GAP; deletion is 0.
-        for (int t = from; t < to; ++t) counts[(size_t)t * NUM_TOKENS + GAP] += 1;
+        if (coversAll && span > 0) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (span >= 16 && useAvx2) lf::pool_avx2::fillInt32Avx2(mDst + from, (size_t)span, GAP);
+          else
+#endif
+            for (int t = from; t < to; ++t) mDst[t] = GAP;
+        }
         continue;
       }
       const auto& pm = msas[c];
       const int8_t* rowRes = pm.res.data() + (size_t)k * (size_t)pm.width;
       const int dBeg = pm.delOff[k], dEnd = pm.delOff[k + 1];
       if (chainDense[c]) {
-        for (int t = from; t < to; ++t) {
-          const int tok = (int)rowRes[t - from];
-          mDst[t] = tok;
-          counts[(size_t)t * NUM_TOKENS + tok] += 1;
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+        if (span >= 32 && useAvx2) {
+          lf::pool_avx2::widenI8ToI32Avx2(rowRes, mDst + from, (size_t)span);
+        } else
+#endif
+        {
+          for (int t = from; t < to; ++t) mDst[t] = (int)rowRes[t - from];
         }
         for (int di = dBeg; di < dEnd; ++di) {
           const int col = pm.dels[di].first;
-          if (col < to - from) {
+          if (col < span) {
             const int t = from + col;
             const int d = pm.dels[di].second;
             const float v = deletionTransform(d);
@@ -1022,9 +1135,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
         int di = dBeg;
         for (int t = from; t < to; ++t) {
           const int r = local[t];
-          const int tok = (int)rowRes[r];
-          mDst[t] = tok;
-          counts[(size_t)t * NUM_TOKENS + tok] += 1;
+          mDst[t] = (int)rowRes[r];
           while (di < dEnd && pm.dels[di].first < r) ++di;
           if (di < dEnd && pm.dels[di].first == r) {
             const float v = deletionTransform(pm.dels[di].second);
@@ -1037,11 +1148,77 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     }
   }
   std::vector<float> deletionMean((size_t)T), profile((size_t)T * NUM_TOKENS);
-  for (int t = 0; t < T; ++t) {
-    deletionMean[t] = (float)(delSum[t] / S);
-    const int* col = counts.data() + (size_t)t * NUM_TOKENS;
-    float* pOut = profile.data() + (size_t)t * NUM_TOKENS;
-    for (int k = 0; k < NUM_TOKENS; ++k) pOut[k] = (float)((double)col[k] / S);
+  for (int t = 0; t < T; ++t) deletionMean[t] = (float)(delSum[t] / S);
+
+  // Per-chain L1D-resident 64-col x 255-row profile reduction over compact int8_t pm.res.
+  std::vector<int> liveIdx;
+  liveIdx.reserve((size_t)S);
+  std::vector<uint32_t> nonDenseCnt;
+  for (int c = 0; c < nChains; ++c) {
+    const int from = info[c].from, to = info[c].to;
+    if (from >= to) continue;
+    const auto& pm = msas[c];
+    const int W = pm.width;
+    liveIdx.clear();
+    for (int s = 0; s < S; ++s) {
+      const int k = pairing[(size_t)s * (size_t)nChains + (size_t)c];
+      if (k >= 0) liveIdx.push_back(k);
+    }
+    const uint32_t gapRows = (uint32_t)(S - (int)liveIdx.size());
+    const size_t nLive = liveIdx.size();
+    const bool dense = chainDense[c] != 0;
+    if (!dense) nonDenseCnt.assign((size_t)W * NUM_TOKENS, 0);
+    const int8_t* resBase = pm.res.data();
+    const size_t wStride = (size_t)W;
+    for (int c0 = 0; c0 < W; c0 += 64) {
+      const int cw = std::min(64, W - c0);
+      uint32_t colCnt[64][36] = {};
+      for (size_t r0 = 0; r0 < nLive; r0 += 255) {
+        const size_t rn = std::min<size_t>(255, nLive - r0);
+        uint8_t b0[64][36] = {};
+        uint8_t b1[64][36] = {};
+        size_t r = 0;
+        for (; r + 2 <= rn; r += 2) {
+          const int8_t* s0 = resBase + (size_t)liveIdx[r0 + r] * wStride + (size_t)c0;
+          const int8_t* s1 = resBase + (size_t)liveIdx[r0 + r + 1] * wStride + (size_t)c0;
+          for (int k = 0; k < cw; ++k) {
+            b0[k][(unsigned char)s0[k]] += 1;
+            b1[k][(unsigned char)s1[k]] += 1;
+          }
+        }
+        if (r < rn) {
+          const int8_t* s0 = resBase + (size_t)liveIdx[r0 + r] * wStride + (size_t)c0;
+          for (int k = 0; k < cw; ++k) b0[k][(unsigned char)s0[k]] += 1;
+        }
+        for (int k = 0; k < cw; ++k) {
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+          if (useAvx2) {
+            lf::pool_avx2::flushProfileDualBank32Avx2(b0[k], b1[k], colCnt[k]);
+            colCnt[k][32] += (uint32_t)b0[k][32] + (uint32_t)b1[k][32];
+            continue;
+          }
+#endif
+          for (int j = 0; j < NUM_TOKENS; ++j) colCnt[k][j] += (uint32_t)b0[k][j] + (uint32_t)b1[k][j];
+        }
+      }
+      for (int k = 0; k < cw; ++k) {
+        colCnt[k][GAP] += gapRows;
+        if (dense) {
+          float* pOut = profile.data() + (size_t)(from + c0 + k) * NUM_TOKENS;
+          for (int j = 0; j < NUM_TOKENS; ++j) pOut[j] = (float)((double)colCnt[k][j] / S);
+        } else {
+          uint32_t* dst = nonDenseCnt.data() + (size_t)(c0 + k) * NUM_TOKENS;
+          std::memcpy(dst, colCnt[k], (size_t)NUM_TOKENS * sizeof(uint32_t));
+        }
+      }
+    }
+    if (!dense) {
+      for (int t = from; t < to; ++t) {
+        const uint32_t* col = nonDenseCnt.data() + (size_t)local[t] * NUM_TOKENS;
+        float* pOut = profile.data() + (size_t)t * NUM_TOKENS;
+        for (int j = 0; j < NUM_TOKENS; ++j) pOut[j] = (float)((double)col[j] / S);
+      }
+    }
   }
   F.ints["msa"] = std::move(msa);
   F.ints["msa_paired"] = std::move(paired);
@@ -1049,7 +1226,13 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
   F.ints["has_deletion"] = std::move(hasDeletion);
   F.floats["deletion_mean"] = std::move(deletionMean);
   F.floats["profile"] = std::move(profile);
-  F.ints["msa_mask"] = std::vector<int>(ST, 1);
+  std::vector<int> msaMask(ST);
+#if LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (ST >= 16 && useAvx2) lf::pool_avx2::fillInt32Avx2(msaMask.data(), ST, 1);
+  else
+#endif
+    std::fill(msaMask.begin(), msaMask.end(), 1);
+  F.ints["msa_mask"] = std::move(msaMask);
   F.msaRows = S;
 }
 

@@ -252,6 +252,75 @@ void testUnitEdgeCases() {
     }
     assert(sawNegDel);
   }
+
+  // 10. Exhaustive 0..255 byte-bijection & 32B-boundary insertion/compaction parity (AVX2 vs reference)
+  {
+    const auto& ws = lf::boltz_detail::wsLut();
+    const auto& up = lf::boltz_detail::upperLut();
+    const auto& pLut = lf::boltz_detail::protLut();
+    std::string nonWsAll;
+    for (int b = 0; b < 256; ++b) {
+      if (!ws[(size_t)b]) nonWsAll.push_back((char)(unsigned char)b);
+    }
+    const std::string cases[] = {
+      nonWsAll,
+      std::string(31, 'a') + std::string(32, 'A') + std::string(33, 'z') + std::string(33, 'C'),
+      std::string(254, 'a') + "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIKLMNPQRSTVWY" + std::string(255, 'b') + "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIKLMNPQRSTVWY" + std::string(256, 'c') + "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIKLMNPQRSTVWY",
+      std::string(64, '-'),
+      std::string(65, 'A') + "x" + std::string(65, 'G'),
+      std::string(40, 'A') + " " + std::string(40, 'C'),
+      std::string(40, 'A') + "\t" + std::string(40, 'C'),
+    };
+    std::vector<char> flat;
+    for (const auto& s : cases) {
+      for (bool checkWs : {false, true}) {
+        auto got = lf::boltz_detail::scanFlatOnly(s, checkWs, flat, up, pLut, ws);
+        // Scalar oracle
+        std::string refFlat;
+        size_t refCols = 0;
+        bool refLo = false, refWs = false;
+        for (unsigned char ch : s) {
+          if (ch != '-') refFlat.push_back((char)up[ch]);
+          const int8_t code = pLut[ch];
+          if (code >= 0) ++refCols;
+          else if ((unsigned)(ch - 'a') < 26u) refLo = true;
+          else if (checkWs && ws[ch]) { refWs = true; break; }
+        }
+        assert(got.foundWs == refWs);
+        if (!refWs) {
+          assert(got.flen == refFlat.size() && got.cols == refCols && got.hasLower == refLo);
+          assert(std::memcmp(flat.data(), refFlat.data(), refFlat.size()) == 0);
+          // Tokenize parity (both tokeniseFlatBytes and tokeniseDirect)
+          std::vector<int8_t> refTok;
+          std::vector<uint8_t> refDel;
+          int lower = 0;
+          for (unsigned char ch : s) {
+            const int8_t code = pLut[ch];
+            if (code >= 0) {
+              refTok.push_back(code);
+              refDel.push_back((uint8_t)(lower < 255 ? lower : 255));
+              lower = 0;
+            } else if ((unsigned)(ch - 'a') < 26u) {
+              ++lower;
+            }
+          }
+          assert(refTok.size() == refCols);
+          std::vector<int8_t> gotTok(refCols, -99);
+          std::vector<uint8_t> gotDel(refCols, 0xCC);
+          lf::boltz_detail::tokeniseFlatBytes(s, refCols, refLo,
+                                              refCols ? gotTok.data() : nullptr,
+                                              refCols ? gotDel.data() : nullptr, pLut);
+          assert(gotTok == refTok && gotDel == refDel);
+          std::vector<int> dirTok, dirDel;
+          lf::boltz_detail::tokeniseDirect(s, refCols, refLo, dirTok, dirDel, pLut);
+          assert(dirTok.size() == refCols && dirDel.size() == refCols);
+          for (size_t k = 0; k < refCols; ++k) {
+            assert(dirTok[k] == (int)refTok[k] && dirDel[k] == (int)refDel[k]);
+          }
+        }
+      }
+    }
+  }
 }
 
 void testCapsAndLimits() {

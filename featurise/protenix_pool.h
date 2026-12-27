@@ -34,15 +34,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "pool_avx2.h"
 #ifndef LF_PROTENIX_SIMD
-#if defined(__SSE2__) && !defined(__CUDACC__)
 #define LF_PROTENIX_SIMD 1
-#else
-#define LF_PROTENIX_SIMD 0
-#endif
-#endif
-#if LF_PROTENIX_SIMD
-#include <emmintrin.h>
 #endif
 
 #include "featurise.h"
@@ -52,6 +46,13 @@ namespace lf {
 struct PxMsa { std::vector<std::string> seqs, descs; };
 
 namespace detail {
+inline bool pxUseAvx2() noexcept {
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  return pool_avx2::hasAvx2();
+#else
+  return false;
+#endif
+}
 inline bool isPxWs(unsigned char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
 }
@@ -158,6 +159,9 @@ inline uint64_t hashByteSlice(const uint8_t* p, size_t n) {
   return h;
 }
 inline const char* pxFirstLower(const char* p, size_t n) {
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (n >= 32 && pxUseAvx2()) return pool_avx2::findFirstLowerAvx2(p, n);
+#endif
   for (size_t i = 0; i < n; ++i) {
     if ((unsigned int)((unsigned char)p[i] - 97u) < 26u) return p + i;
   }
@@ -175,6 +179,14 @@ inline std::string_view pxExtractKey(std::string_view sv, std::string& scratch, 
   char* dst = scratch.data() + prefix;
   const char* src = sv.data();
   const size_t n = sv.size();
+  const size_t rem = n - (prefix + 1);
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (rem >= 32 && pxUseAvx2()) {
+    const size_t written = pool_avx2::stripLowerAvx2(src + prefix + 1, rem, dst);
+    copied = true;
+    return std::string_view(scratch.data(), prefix + written);
+  }
+#endif
   for (size_t i = prefix + 1; i < n; ++i) {
     if ((unsigned int)((unsigned char)src[i] - 97u) >= 26u) *dst++ = src[i];
   }
@@ -473,6 +485,11 @@ inline PxRawMsa pxParseRaw(const std::string& text) {
   return m;
 }
 inline int pxCountCols(std::string_view sv, const std::array<int8_t, 256>& fusedLut) {
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (sv.size() >= 32 && pxUseAvx2()) {
+    return (int)pool_avx2::countAlignedUpperDashAvx2(sv.data(), sv.size());
+  }
+#endif
   int cols = 0;
   const char* p = sv.data();
   const size_t n = sv.size();
@@ -482,6 +499,146 @@ inline int pxCountCols(std::string_view sv, const std::array<int8_t, 256>& fused
   return cols;
 }
 
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2")))
+inline void pxFusedFeaturizeRowAvx2(std::string_view sv, int cols, const std::array<int8_t, 256>& fusedLut,
+                                    uint8_t* mRow, uint8_t* dRow,
+                                    std::vector<std::pair<int, int>>* rowDels,
+                                    bool& outIsAmbig, bool& outHasDel) {
+  const char* p = sv.data();
+  const size_t n = sv.size();
+  int col = 0, ins = 0;
+  bool isAmbig = false;
+  bool hasDel = false;
+  if (rowDels) rowDels->clear();
+
+  __m256i vLutLo, vLutHi;
+  pool_avx2::loadUpperLutAvx2(fusedLut.data(), vLutLo, vLutHi);
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)fusedLut[(unsigned char)'-']);
+  const __m256i vBit5 = _mm256_set1_epi8(32);
+  const __m256i vMask31 = _mm256_set1_epi8(31);
+  const __m256i vZero = _mm256_setzero_si256();
+
+  size_t i = 0;
+  while (i + 32 <= n && col + 32 <= cols) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const __m256i isAl = _mm256_or_si256(isUp, isDash);
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(isAl);
+
+    if (aMask == 0xFFFFFFFFu) {
+      const __m256i rawTag = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+      const __m256i amb = _mm256_and_si256(rawTag, vBit5);
+      if (!_mm256_testz_si256(amb, amb)) isAmbig = true;
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), _mm256_and_si256(rawTag, vMask31));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dRow + col), vZero);
+      if (ins > 0) {
+        dRow[col] = (uint8_t)(ins < 127 ? ins : 127);
+        hasDel = true;
+        if (rowDels) rowDels->emplace_back(col, ins);
+        ins = 0;
+      }
+      col += 32;
+      i += 32;
+      continue;
+    }
+
+    const __m256i isLo = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+    const uint32_t lMask = (uint32_t)_mm256_movemask_epi8(isLo);
+    if (((~aMask) & (~lMask)) != 0u) isAmbig = true;
+
+    if (aMask == 0u) {
+      ins += 32;
+      i += 32;
+      continue;
+    }
+
+    const __m256i rawTag = pool_avx2::lookupUpperDashAvx2(v, vLutLo, vLutHi, isDash, vGap);
+    const __m256i amb = _mm256_and_si256(_mm256_and_si256(rawTag, vBit5), isAl);
+    if (!_mm256_testz_si256(amb, amb)) isAmbig = true;
+    const __m256i tokVec = _mm256_and_si256(rawTag, vMask31);
+
+    const size_t outStart = (size_t)col;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dRow + outStart), vZero);
+    const size_t outN = pool_avx2::compact32BytesAvx2(tokVec, aMask, mRow + outStart);
+
+    const int firstA = pool_avx2::ctz32(aMask);
+    const int lastA = 31 - pool_avx2::clz32(aMask);
+    const int totalLead = ins + firstA;
+    if (totalLead > 0) {
+      dRow[outStart] = (uint8_t)(totalLead < 127 ? totalLead : 127);
+      hasDel = true;
+      if (rowDels) rowDels->emplace_back((int)outStart, totalLead);
+    }
+    uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~((1u << firstA) - 1u));
+    while (inner != 0u) {
+      const int b = pool_avx2::ctz32(inner);
+      const int nextA = pool_avx2::ctz32(aMask >> b) + b;
+      const int cnt = nextA - b;
+      const int outIdx = (int)outStart + pool_avx2::popcnt32(aMask & ((1u << nextA) - 1u));
+      dRow[outIdx] = (uint8_t)cnt;
+      hasDel = true;
+      if (rowDels) rowDels->emplace_back(outIdx, cnt);
+      inner &= ~((1u << nextA) - 1u);
+    }
+    ins = 31 - lastA;
+    col = (int)(outStart + outN);
+    i += 32;
+  }
+
+  while (i < n) {
+    const int8_t tag = fusedLut[(unsigned char)p[i++]];
+    if ((uint8_t)tag < 32u) {
+      if (col < cols) {
+        mRow[col] = (uint8_t)tag;
+        dRow[col] = (uint8_t)(ins < 127 ? ins : 127);
+        if (ins) {
+          hasDel = true;
+          if (rowDels) rowDels->emplace_back(col, ins);
+        }
+      }
+      ++col;
+      ins = 0;
+    } else if (tag == -1) {
+      ++ins;
+    } else if (tag >= 32) {
+      isAmbig = true;
+      if (col < cols) {
+        mRow[col] = (uint8_t)(tag - 32);
+        dRow[col] = (uint8_t)(ins < 127 ? ins : 127);
+        if (ins) {
+          hasDel = true;
+          if (rowDels) rowDels->emplace_back(col, ins);
+        }
+      }
+      ++col;
+      ins = 0;
+    } else {
+      isAmbig = true;
+      ++ins;
+    }
+  }
+  if (col != cols) {
+    isAmbig = true;
+    if (col < cols) {
+      const size_t rem = (size_t)(cols - col);
+      if (rem > 0) {
+        std::memset(mRow + col, 0, rem);
+        std::memset(dRow + col, 0, rem);
+      }
+    }
+  }
+  outIsAmbig = isAmbig;
+  outHasDel = hasDel;
+}
+#endif
+
 // Single-pass featurize using fused LUT, returning:
 //   isAmbig: true iff any ambiguous uppercase char, non-lowercase unmapped byte, or col != cols
 //   hasDel : true iff any mapped column [0, cols) had ins > 0
@@ -490,6 +647,12 @@ inline void pxFusedFeaturizeRow(std::string_view sv, int cols, const std::array<
                                 uint8_t* mRow, uint8_t* dRow,
                                 std::vector<std::pair<int, int>>* rowDels,
                                 bool& outIsAmbig, bool& outHasDel) {
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  if (cols >= 32 && sv.size() >= 32 && pxUseAvx2()) {
+    pxFusedFeaturizeRowAvx2(sv, cols, fusedLut, mRow, dRow, rowDels, outIsAmbig, outHasDel);
+    return;
+  }
+#endif
   const char* p = sv.data();
   const size_t n = sv.size();
   int col = 0, ins = 0;
@@ -497,53 +660,9 @@ inline void pxFusedFeaturizeRow(std::string_view sv, int cols, const std::array<
   bool hasDel = false;
   if (rowDels) rowDels->clear();
   size_t i = 0;
-#if LF_PROTENIX_SIMD
-  const __m128i loBound = _mm_set1_epi8((char)(65 - 128));
-  const __m128i hiBound = _mm_set1_epi8((char)(26 - 128));
-  const __m128i dashVec = _mm_set1_epi8('-');
-#endif
+  const uint64_t zero64 = 0;
   while (i < n) {
-    // Re-enter fast chunk path whenever ins == 0 (immediately resumes after each insertion run).
     if (ins == 0 && col < cols) {
-#if LF_PROTENIX_SIMD
-      while (i + 16 <= n && col < cols) {
-        const __m128i v = _mm_loadu_si128((const __m128i*)(p + i));
-        const __m128i upper = _mm_cmplt_epi8(_mm_sub_epi8(v, loBound), hiBound);
-        const __m128i dash = _mm_cmpeq_epi8(v, dashVec);
-        const int mask = _mm_movemask_epi8(_mm_or_si128(upper, dash));
-        int runLen = (mask == 0xFFFF) ? 16 : __builtin_ctz((unsigned)(~mask & 0xFFFF));
-        if (runLen == 0) break;
-        const int avail = cols - col;
-        if (runLen == 16 && avail >= 16) {
-          uint8_t orTags = 0;
-          for (int j = 0; j < 16; ++j) {
-            const uint8_t t = (uint8_t)fusedLut[(unsigned char)p[i + (size_t)j]];
-            mRow[col + j] = (uint8_t)(t & 31u);
-            orTags |= t;
-          }
-          if (orTags >= 32u) isAmbig = true;
-          const uint64_t zero64 = 0;
-          std::memcpy(dRow + col, &zero64, 8);
-          std::memcpy(dRow + col + 8, &zero64, 8);
-          col += 16;
-          i += 16;
-          continue;
-        }
-        if (runLen > avail) runLen = avail;
-        uint8_t orTags = 0;
-        for (int j = 0; j < runLen; ++j) {
-          const uint8_t t = (uint8_t)fusedLut[(unsigned char)p[i + (size_t)j]];
-          mRow[col + j] = (uint8_t)(t & 31u);
-          dRow[col + j] = 0;
-          orTags |= t;
-        }
-        if (orTags >= 32u) isAmbig = true;
-        col += runLen;
-        i += (size_t)runLen;
-        if (mask != 0xFFFF && runLen < avail) break;
-      }
-#else
-      const uint64_t zero64 = 0;
       while (i + 8 <= n && col + 8 <= cols) {
         const int8_t t0 = fusedLut[(unsigned char)p[i + 0]];
         const int8_t t1 = fusedLut[(unsigned char)p[i + 1]];
@@ -562,7 +681,6 @@ inline void pxFusedFeaturizeRow(std::string_view sv, int cols, const std::array<
         col += 8;
         i += 8;
       }
-#endif
       if (i >= n) break;
     }
     const int8_t tag = fusedLut[(unsigned char)p[i++]];
@@ -617,6 +735,9 @@ inline void pxAccumProfileTiled(const uint8_t* rows, int numRows, int cols, uint
   if (numRows <= 0 || cols <= 0) return;
   constexpr int kColTile = 64;
   constexpr int kRowChunk = 255;
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = pxUseAvx2();
+#endif
   for (int r0 = 0; r0 < numRows; r0 += kRowChunk) {
     const int rn = std::min(kRowChunk, numRows - r0);
     for (int c0 = 0; c0 < cols; c0 += kColTile) {
@@ -638,6 +759,12 @@ inline void pxAccumProfileTiled(const uint8_t* rows, int numRows, int cols, uint
       }
       for (int k = 0; k < cw; ++k) {
         uint32_t* dst = profCounts + (size_t)(c0 + k) * 32;
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+        if (useAvx2) {
+          pool_avx2::flushProfileDualBank32Avx2(tile0[k], tile1[k], dst);
+          continue;
+        }
+#endif
         for (int j = 0; j < 32; ++j) dst[j] += (uint32_t)tile0[k][j] + (uint32_t)tile1[k][j];
       }
     }
@@ -1207,7 +1334,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
     detail::PxDedupSet dedupSet;
     detail::PxRowSet rowSet;
     std::string keyScratch;
-    std::vector<uint8_t> mTmp, dTmp, profBatch, gapRow, fallbackRowBuf;
+    std::vector<uint8_t> mTmp, dTmp, profBatch, delBatch, gapRow, fallbackRowBuf;
     std::vector<std::pair<int, int>> rowDels;
     rowDels.reserve(64);
     const auto& ch = chains[c];
@@ -1221,18 +1348,44 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
       ci.profCounts.assign((size_t)L * 32, 0);
       ci.delSums.assign((size_t)L, 0);
     }
-    if (needProf) profBatch.resize((size_t)255 * (size_t)L);
+    if (needProf) {
+      profBatch.resize((size_t)255 * (size_t)L);
+      delBatch.resize((size_t)255 * (size_t)L);
+    }
     int profBatchRows = 0;
+    int delBatchRows = 0;
     auto flushProfBatch = [&]() {
       if (profBatchRows > 0) {
         detail::pxAccumProfileTiled(profBatch.data(), profBatchRows, L, ci.profCounts.data());
         profBatchRows = 0;
       }
     };
+    auto flushDelBatch = [&]() {
+      if (delBatchRows > 0) {
+#if LF_PROTENIX_SIMD && LF_POOL_AVX2 && !defined(__CUDACC__)
+        if (L >= 32 && detail::pxUseAvx2()) {
+          pool_avx2::accumU8TileContig255Avx2(delBatch.data(), (size_t)L, (size_t)delBatchRows, L, ci.delSums.data());
+          delBatchRows = 0;
+          return;
+        }
+#endif
+        uint64_t* dDst = ci.delSums.data();
+        for (int r = 0; r < delBatchRows; ++r) {
+          const uint8_t* src = delBatch.data() + (size_t)r * (size_t)L;
+          for (int k = 0; k < L; ++k) dDst[(size_t)k] += src[k];
+        }
+        delBatchRows = 0;
+      }
+    };
     auto pushProfRow = [&](const uint8_t* mRow) {
       if (!needProf) return;
       std::memcpy(profBatch.data() + (size_t)profBatchRows * (size_t)L, mRow, (size_t)L);
       if (++profBatchRows >= 255) flushProfBatch();
+    };
+    auto pushDelRow = [&](const uint8_t* dRow) {
+      if (!needProf) return;
+      std::memcpy(delBatch.data() + (size_t)delBatchRows * (size_t)L, dRow, (size_t)L);
+      if (++delBatchRows >= 255) flushDelBatch();
     };
 
     const bool checkPaired = needPairing && readsMsa(c);
@@ -1424,8 +1577,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
           ++ci.upRows;
           if (needProf) {
             if (hasDel) {
+              pushDelRow(dBuf);
               uint64_t* dDst = ci.delSums.data();
-              for (int k = 0; k < L; ++k) dDst[(size_t)k] += dBuf[k];
               for (const auto& [col, extra] : bExtraIns[j]) dDst[(size_t)col] += (uint64_t)extra;
             }
             pushProfRow(mBuf);
@@ -1474,9 +1627,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
         ++ci.upRows;
         if (needProf) {
           if (ci.ppHasDel[r]) {
-            const uint8_t* dRow = ci.ppDel.data() + r * (size_t)L;
+            pushDelRow(ci.ppDel.data() + r * (size_t)L);
             uint64_t* dDst = ci.delSums.data();
-            for (int k = 0; k < L; ++k) dDst[(size_t)k] += dRow[k];
             while (liIdx < ci.ppLargeIns.size() && ci.ppLargeIns[liIdx].row == (int)r) {
               dDst[(size_t)ci.ppLargeIns[liIdx].col] += (uint64_t)ci.ppLargeIns[liIdx].extra;
               ++liIdx;
@@ -1509,6 +1661,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
       }
     }
     flushProfBatch();
+    flushDelBatch();
   });
   std::vector<detail::PxRawMsa>{}.swap(parsedU);
   std::vector<detail::PxRawMsa>{}.swap(parsedP);

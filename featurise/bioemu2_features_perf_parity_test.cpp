@@ -345,6 +345,57 @@ void testProtCodeAllBytes() {
     char c = (char)i;
     assert(lf::bioemu2::protCode(c) == refProtCode(c));
   }
+  // Exhaustive 32B-crossing alignedWidth, hasNonGap, and appendEncoded parity (including invalid chars 0..255)
+  const std::string q64 = makeSeq(64, 901);
+  lf::bioemu2::Chain ch;
+  ch.id = "T"; ch.kind = "protein"; ch.sequence = q64;
+  // Valid rows spanning 32B boundaries with 0, 1, 31, 32, 33, 255, 300 insertions + trailing insertions
+  const std::vector<std::string> validRows = {
+    q64,
+    std::string(64, '-'),
+    std::string(31, 'a') + q64.substr(0, 32) + std::string(33, 'b') + q64.substr(32) + std::string(17, 'z'),
+    std::string(300, 'a') + q64.substr(0, 1) + std::string(256, 'c') + q64.substr(1),
+    "A" + std::string(32, 'x') + q64.substr(1, 31) + "yz" + q64.substr(32),
+  };
+  for (const auto& r : validRows) {
+    size_t refW = r.size() - (size_t)std::count_if(r.begin(), r.end(), lf::bioemu2::detail::a3mInsertion);
+    assert(lf::bioemu2::detail::alignedWidth(r) == refW);
+    bool refNG = r.find_first_not_of('-') != std::string::npos;
+    assert(lf::bioemu2::detail::hasNonGap(r) == refNG);
+  }
+  auto refEnc = refEncodeRows(validRows, ch);
+  lf::bioemu2::detail::PackedMsa pm;
+  pm.reserve((int)validRows.size(), 64);
+  for (size_t i = 0; i < validRows.size(); ++i) pm.appendEncoded(validRows[i], ch, i + 1);
+  assert(pm.rows == (int)validRows.size());
+  for (size_t i = 0; i < validRows.size(); ++i) {
+    for (int k = 0; k < 64; ++k) assert((int)pm.res[i * 64 + (size_t)k] == refEnc[i].res[(size_t)k]);
+    std::map<int, int> gotDels;
+    for (int di = pm.delOff[i]; di < pm.delOff[i + 1]; ++di) gotDels[pm.dels[(size_t)di].first] = pm.dels[(size_t)di].second;
+    assert(gotDels == refEnc[i].dels);
+  }
+  // Every invalid byte (including NUL, digits, punctuation, non-ASCII 0x80..0xFF) inside a 64-byte row
+  for (int b = 0; b < 256; ++b) {
+    const unsigned char c = (unsigned char)b;
+    if (refProtCode((char)c) >= 0 || lf::bioemu2::detail::a3mInsertion((char)c)) continue;
+    std::string badRow = q64;
+    badRow[17] = (char)c;  // inside first 32B AVX2 chunk
+    lf::bioemu2::detail::PackedMsa pmBad;
+    pmBad.reserve(1, 64);
+    int deferred = -1;
+    pmBad.appendEncoded(badRow, ch, 1, &deferred);
+    assert(deferred == b);
+    bool threw = false;
+    try {
+      lf::bioemu2::detail::PackedMsa pmThrow;
+      pmThrow.reserve(1, 64);
+      pmThrow.appendEncoded(badRow, ch, 1, nullptr);
+    } catch (const std::runtime_error& e) {
+      std::string expected = std::string("BioEmu2: ") + (char)c + " is not an MSA residue";
+      threw = std::strcmp(e.what(), expected.c_str()) == 0;
+    }
+    assert(threw);
+  }
 }
 
 void testForEachRecordEdgeCases() {

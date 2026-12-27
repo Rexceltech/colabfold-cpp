@@ -483,6 +483,68 @@ void runParitySuite(std::ostream& out) {
       Hasher h; h.batchMsa(b);
       record("apply_with_dna_chain", h.h);
     }
+
+    // Exhaustive 0..255 byte-bijection & 32B-boundary widening/insertion parity for parseRowInto
+    {
+      const auto& pLut = lf::rf3_detail::protLut();
+      const auto& rLut = lf::rf3_detail::rnaLut();
+      std::string allBytes;
+      for (int b = 0; b < 256; ++b) {
+        if (b != '\n' && b != '\r') allBytes.push_back((char)(unsigned char)b);
+      }
+      allBytes += "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIKLMNPQRSTVWY-\r\n";
+      const std::string rows[] = {
+        allBytes,
+        std::string(31, 'a') + std::string(32, 'A') + std::string(33, 'z') + std::string(33, 'T'),
+        std::string(254, 'a') + "ACGUACGUACGUACGUACGUACGUACGUACGUACGU" + std::string(256, 'b') + "TTTTGGGGCCCCAAAA-NNNN-UUUU-ACGTACGT",
+        std::string(65, 'A'),
+        std::string(64, '-'),
+      };
+      for (bool rna : {false, true}) {
+        const auto& tLut = rna ? rLut : pLut;
+        for (const auto& s : rows) {
+          const char* b = s.data();
+          const char* e = b + s.size();
+          int refW = 0;
+          for (const char* p = b; p < e; ++p) if (pLut[(unsigned char)*p] >= 0) ++refW;
+          assert(lf::rf3_detail::measureWidth(b, e, pLut) == refW);
+          for (int curW : {0, 31, 32, 33, refW, std::max(0, refW - 1), refW + 7}) {
+            std::vector<int8_t> refM((size_t)curW, 0), gotM((size_t)curW, 0);
+            std::vector<uint8_t> refI((size_t)curW, 0), gotI((size_t)curW, 0);
+            std::vector<int> gotMi((size_t)curW, 0), gotIi((size_t)curW, 0);
+            const char* ee = e;
+            while (ee > b && (ee[-1] == '\n' || ee[-1] == '\r')) --ee;
+            int rCol = 0, rLow = 0;
+            bool rOk = true;
+            for (const char* p = b; p < ee; ++p) {
+              const unsigned char ch = (unsigned char)*p;
+              if (pLut[ch] >= 0) {
+                if (rCol >= curW) { rCol = rCol + 1; rOk = false; break; }
+                refM[(size_t)rCol] = tLut[ch];
+                refI[(size_t)rCol] = (uint8_t)(rLow < 255 ? rLow : 255);
+                ++rCol; rLow = 0;
+              } else if ((unsigned)(ch - 'a') < 26u) {
+                ++rLow;
+              }
+            }
+            int gCol = 0, gColI = 0;
+            bool gOk = lf::rf3_detail::parseRowInto(b, e, pLut, tLut,
+                                                    curW ? gotM.data() : nullptr,
+                                                    curW ? gotI.data() : nullptr, curW, gCol);
+            bool gOkI = lf::rf3_detail::parseRowInto(b, e, pLut, tLut,
+                                                     curW ? gotMi.data() : nullptr,
+                                                     curW ? gotIi.data() : nullptr, curW, gColI);
+            assert(gOk == rOk && gCol == rCol && gOkI == rOk && gColI == rCol);
+            if (rOk) {
+              for (int k = 0; k < rCol; ++k) {
+                assert(gotM[(size_t)k] == refM[(size_t)k] && gotI[(size_t)k] == refI[(size_t)k]);
+                assert(gotMi[(size_t)k] == (int)refM[(size_t)k] && gotIi[(size_t)k] == (int)refI[(size_t)k]);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 

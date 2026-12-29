@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <set>
@@ -50,6 +51,73 @@ inline string asciiLower(string s) {
   return s;
 }
 
+inline bool eqAsciiCI(const char* p, const char* target, size_t len) {
+  for (size_t k = 0; k < len; ++k) {
+    char c = p[k];
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (c != target[k]) return false;
+  }
+  return true;
+}
+
+inline bool isReservedWordSlow(const char* p, size_t n) {
+  if (n >= 5 && p[4] == '_') {
+    if (eqAsciiCI(p, "data_", 5) || eqAsciiCI(p, "save_", 5)) return true;
+    return n == 5 && (eqAsciiCI(p, "loop_", 5) || eqAsciiCI(p, "stop_", 5));
+  }
+  return n == 7 && p[6] == '_' && eqAsciiCI(p, "global_", 7);
+}
+
+inline bool isReservedWord(std::string_view s) {
+  const size_t n = s.size();
+  const char* p = s.data();
+  return ((n >= 5 && p[4] == '_') || (n == 7 && p[6] == '_')) && isReservedWordSlow(p, n);
+}
+
+// mmCIF 1.1 quoting bits: 1=special anywhere, 2=newline, 4=single-quote, 8=double-quote, 16=leading-only special.
+constexpr std::array<uint8_t, 256> makeQuoteFlags() {
+  std::array<uint8_t, 256> t{};
+  for (unsigned char c : {' ', '\t', '\v', '\f', '#'}) t[c] = 1;
+  t[(unsigned char)'\n'] = t[(unsigned char)'\r'] = 1 | 2;
+  t[(unsigned char)'\''] = 1 | 4;
+  t[(unsigned char)'"'] = 1 | 8;
+  for (unsigned char c : {'_', ';', '$', '[', ']'}) t[c] = 16;
+  return t;
+}
+inline constexpr std::array<uint8_t, 256> kQuoteFlags = makeQuoteFlags();
+
+inline uint8_t quoteFlags(std::string_view s) {
+  if (s.empty()) return 0;
+  const char* const sp = s.data();
+  uint8_t flags = static_cast<uint8_t>(kQuoteFlags[(unsigned char)sp[0]] >> 4);
+  for (size_t k = 0, len = s.size(); k < len; ++k) flags |= kQuoteFlags[(unsigned char)sp[k]];
+  return flags;
+}
+
+inline void appendMultilineInto(std::string_view s, string& out) {
+  if (!s.empty() && (s[0] == ';' || s.find("\n;") != std::string_view::npos || s.find("\r;") != std::string_view::npos))
+    throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
+  out.append("\n;", 2); out.append(s.data(), s.size()); out.append("\n;\n", 3);
+}
+
+inline void quoteInto(std::string_view s, string& out, std::string_view emptyToken = "''") {
+  if (s.empty()) { out.append(emptyToken.data(), emptyToken.size()); return; }
+  const uint8_t flags = quoteFlags(s);
+  if ((flags & 1u) == 0 && !isReservedWord(s)) { out.append(s.data(), s.size()); return; }
+  if ((flags & 2u) == 0 && ((flags & 4u) == 0 || (flags & 8u) == 0)) {
+    const char q = ((flags & 4u) == 0) ? '\'' : '"';
+    out.push_back(q); out.append(s.data(), s.size()); out.push_back(q);
+    return;
+  }
+  appendMultilineInto(s, out);
+}
+
+inline string quote(std::string_view s, std::string_view emptyToken = "''") {
+  string out; out.reserve(s.size() + 2);
+  quoteInto(s, out, emptyToken);
+  return out;
+}
+
 /**
  * mmCIF's lexical rules, which are not a shell's:
  *   - a `;` in COLUMN ZERO opens a multi-line value, closed by the next `;` in column zero;
@@ -75,14 +143,6 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
     0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
     1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-  };
-  auto eqCI = [](const char* p, const char* target, size_t len) {
-    for (size_t k = 0; k < len; ++k) {
-      char c = p[k];
-      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-      if (c != target[k]) return false;
-    }
-    return true;
   };
   while (i < n) {
     if (atLineStart && d[i] == ';') {
@@ -123,11 +183,11 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
       tok.value.assign(d + i, wlen);
       tok.quoted = false;
       if (wlen >= 5 && d[i + 4] == '_') {
-        if (eqCI(d + i, "data_", 5)) std::memcpy(tok.value.data(), "data_", 5);
-        else if (eqCI(d + i, "save_", 5)) std::memcpy(tok.value.data(), "save_", 5);
-        else if (wlen == 5 && eqCI(d + i, "loop_", 5)) std::memcpy(tok.value.data(), "loop_", 5);
-        else if (wlen == 5 && eqCI(d + i, "stop_", 5)) std::memcpy(tok.value.data(), "stop_", 5);
-      } else if (wlen == 7 && d[i + 6] == '_' && eqCI(d + i, "global_", 7)) {
+        if (eqAsciiCI(d + i, "data_", 5)) std::memcpy(tok.value.data(), "data_", 5);
+        else if (eqAsciiCI(d + i, "save_", 5)) std::memcpy(tok.value.data(), "save_", 5);
+        else if (wlen == 5 && eqAsciiCI(d + i, "loop_", 5)) std::memcpy(tok.value.data(), "loop_", 5);
+        else if (wlen == 5 && eqAsciiCI(d + i, "stop_", 5)) std::memcpy(tok.value.data(), "stop_", 5);
+      } else if (wlen == 7 && d[i + 6] == '_' && eqAsciiCI(d + i, "global_", 7)) {
         std::memcpy(tok.value.data(), "global_", 7);
       }
       i = j;

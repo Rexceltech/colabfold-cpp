@@ -819,150 +819,12 @@ inline bool canSkipUnusedValidUserCcdBlock(std::string_view text,
   return !present.count(id0);
 }
 
-// Fast buffered byte-exact CIF serializer matching lf::input::serialize(block, name).
+// Backwards-compatible delegates to the buffered mmCIF serializer in input_files.h.
 inline void formatCifLoopRows(const std::vector<const std::string*>& colData, size_t r0, size_t r1, std::string& dst) {
-  static constexpr auto kQuoteFlags = [] {
-    std::array<uint8_t, 256> t{};
-    t[(unsigned char)' '] = 1;
-    t[(unsigned char)'\t'] = 1;
-    t[(unsigned char)'#'] = 1;
-    t[(unsigned char)'\n'] = 1 | 2;
-    t[(unsigned char)'\r'] = 1 | 2;
-    t[(unsigned char)'\''] = 1 | 4;
-    t[(unsigned char)'"'] = 1 | 8;
-    return t;
-  }();
-  const size_t ncols = colData.size();
-  const std::string* const* cols = colData.data();
-  char chunk[65536];
-  char* p = chunk;
-  char* const chunkLimit = chunk + sizeof(chunk) - 520;
-  auto flush = [&] {
-    if (p > chunk) {
-      dst.append(chunk, (size_t)(p - chunk));
-      p = chunk;
-    }
-  };
-  for (size_t r = r0; r < r1; ++r) {
-    for (size_t c = 0; c < ncols; ++c) {
-      const std::string& s = cols[c][r];
-      const size_t len = s.size();
-      if (len == 0) {
-        if (p >= chunkLimit) flush();
-        p[0] = '\''; p[1] = '\''; p[2] = ' ';
-        p += 3;
-        continue;
-      }
-      const char* const sp = s.data();
-      uint8_t flags = (sp[0] == '_' || sp[0] == ';') ? 1u : 0u;
-      for (size_t k = 0; k < len; ++k) flags |= kQuoteFlags[(unsigned char)sp[k]];
-      const bool maybeReserved = (len >= 5 && sp[4] == '_') || (len == 7 && sp[6] == '_');
-      if (flags == 0 && (!maybeReserved || !isCifReservedWord(s))) {
-        if (len <= 500) {
-          if (p >= chunkLimit) flush();
-          std::memcpy(p, sp, len);
-          p[len] = ' ';
-          p += len + 1;
-        } else {
-          flush();
-          dst.append(sp, len);
-          dst.push_back(' ');
-        }
-        continue;
-      }
-      if ((flags & 2u) == 0 && ((flags & 4u) == 0 || (flags & 8u) == 0)) {
-        const char qch = ((flags & 4u) == 0) ? '\'' : '"';
-        if (len <= 500) {
-          if (p >= chunkLimit) flush();
-          *p++ = qch;
-          std::memcpy(p, sp, len);
-          p += len;
-          *p++ = qch;
-          *p++ = ' ';
-        } else {
-          flush();
-          dst.push_back(qch);
-          dst.append(sp, len);
-          dst.push_back(qch);
-          dst.push_back(' ');
-        }
-        continue;
-      }
-      if (sp[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
-        throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
-      flush();
-      dst.append("\n;", 2);
-      dst.append(sp, len);
-      dst.append("\n;\n ", 4);
-    }
-    if (p >= chunkLimit) flush();
-    *p++ = '\n';
-  }
-  flush();
+  detail_io::formatCifLoopRows(colData, r0, r1, dst);
 }
-
 inline std::string fastSerializeCif(const Block& block, const std::string& name = "fold", bool allowParallel = false) {
-  size_t est = 32;
-  for (const auto& [cat, columns] : block) {
-    if (columns.empty()) continue;
-    const size_t n = columns.begin()->second.size();
-    est += columns.size() * (cat.size() + 20) + n * columns.size() * 8;
-  }
-  std::string out;
-  out.reserve(est);
-  out += "data_"; out += name; out += "\n#\n";
-  std::vector<const std::string*> colData;
-  for (const auto& [cat, columns] : block) {
-    if (columns.empty() || columns.begin()->second.empty()) continue;
-    const size_t n = columns.begin()->second.size();
-    if (cat == "chem_comp" && n == 1) {
-      for (const auto& [col, vals] : columns) {
-        if (vals.size() != 1) throw std::runtime_error("Ragged CIF category " + cat);
-        out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back(' ');
-        quoteInto(vals[0], out);
-        out.push_back('\n');
-      }
-      out += "#\n";
-      continue;
-    }
-    out += "loop_\n";
-    colData.clear();
-    colData.reserve(columns.size());
-    for (const auto& [col, vals] : columns) {
-      if (vals.size() != n) throw std::runtime_error("Ragged CIF category " + cat);
-      out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back('\n');
-      colData.push_back(vals.data());
-    }
-    if (allowParallel && n >= 4096 && colData.size() >= 4) {
-      const size_t nChunks = std::min<size_t>(8, (n + 1023) / 1024);
-      const size_t chunkRows = (n + nChunks - 1) / nChunks;
-      std::vector<std::string> parts(nChunks);
-      std::vector<std::exception_ptr> errs(nChunks);
-      const size_t estPerChunk = chunkRows * colData.size() * 7 + 64;
-      lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
-        for (size_t ch = lo; ch < hi; ++ch) {
-          const size_t r0 = ch * chunkRows;
-          const size_t r1 = std::min(n, r0 + chunkRows);
-          if (r0 >= r1) continue;
-          try {
-            parts[ch].reserve(estPerChunk);
-            formatCifLoopRows(colData, r0, r1, parts[ch]);
-          } catch (...) {
-            errs[ch] = std::current_exception();
-          }
-        }
-      });
-      for (auto& e : errs) if (e) std::rethrow_exception(e);
-      size_t totalAdd = 2;
-      for (const auto& pt : parts) totalAdd += pt.size();
-      if (out.capacity() < out.size() + totalAdd) out.reserve(out.size() + totalAdd);
-      for (const auto& pt : parts) out.append(pt);
-    } else {
-      formatCifLoopRows(colData, 0, n, out);
-    }
-    out += "#\n";
-  }
-  return out;
+  return serialize(block, name, allowParallel);
 }
 
 }  // namespace out_detail
@@ -2826,7 +2688,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     std::unique_lock<std::mutex> lk;
     if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
     if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
-    cifText = out_detail::fastSerializeCif(predicted, "fold", allowInnerParallel && !cifMu);
+    cifText = serialize(predicted, "fold", allowInnerParallel && !cifMu);
     predicted.clear();
   }
   std::string fullText;
@@ -2885,7 +2747,7 @@ inline conf_detail::PreparedSample prepareFinalizeCifOnly(
     }
     publishCif(predicted, job, mapChains(native, job, model));
     if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
-    cifText = out_detail::fastSerializeCif(predicted, "fold", false);
+    cifText = serialize(predicted, "fold", false);
   }
   conf_detail::PreparedSample out;
   out.push_back({output, std::move(cifText)});

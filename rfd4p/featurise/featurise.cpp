@@ -2114,46 +2114,8 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
  * for a structure it read, and what the refolding oracle writes into AF3's `userCCD`.
  */
 string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
-  auto isReservedWord = [](const string& s) {
-    auto eqCI = [](const char* p, const char* target, size_t len) {
-      for (size_t k = 0; k < len; ++k) {
-        char c = p[k];
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != target[k]) return false;
-      }
-      return true;
-    };
-    const size_t n = s.size();
-    if (n >= 5 && s[4] == '_') {
-      if (eqCI(s.data(), "data_", 5) || eqCI(s.data(), "save_", 5)) return true;
-      if (n == 5 && (eqCI(s.data(), "loop_", 5) || eqCI(s.data(), "stop_", 5))) return true;
-    } else if (n == 7 && eqCI(s.data(), "global_", 7)) {
-      return true;
-    }
-    return false;
-  };
-  auto quote = [&](const string& v) -> string {
-    if (v.empty()) return string("?");
-    bool hasSpecial = (v[0] == '_' || v[0] == '#' || v[0] == '$' || v[0] == ';' ||
-                       v[0] == '[' || v[0] == ']');
-    bool hasNl = false, hasSq = false, hasDq = false;
-    for (char c : v) {
-      if (c == '\n' || c == '\r') { hasSpecial = true; hasNl = true; }
-      else if (c == ' ' || c == '\t' || c == '#' || std::isspace((unsigned char)c)) hasSpecial = true;
-      else if (c == '\'') { hasSpecial = true; hasSq = true; }
-      else if (c == '"') { hasSpecial = true; hasDq = true; }
-    }
-    if (!hasSpecial && !isReservedWord(v)) return v;
-    if (!hasNl) {
-      if (!hasSq) return "'" + v + "'";
-      if (!hasDq) return "\"" + v + "\"";
-    }
-    if (v[0] == ';' || v.find("\n;") != string::npos || v.find("\r;") != string::npos)
-      throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
-    return "\n;" + v + "\n;\n";
-  };
-  auto appendPair = [&](string& dst, const string& tag, const string& v) {
-    const string q = quote(v);
+  auto appendPair = [](string& dst, const string& tag, const string& v) {
+    const string q = cif::quote(v, "?");
     dst += tag;
     if (q[0] != '\n') dst += ' ';
     dst += q;
@@ -2192,7 +2154,7 @@ string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
           if (rows[r] != id) continue;
           string line;
           for (const auto& [col, v] : c->second) {
-            const string q = quote(r < v.size() ? v[r] : string("?"));
+            const string q = cif::quote(r < v.size() ? std::string_view(v[r]) : std::string_view("?"), "?");
             if (!line.empty() && line.back() != '\n' && q[0] != '\n') line += ' ';
             if (q[0] == '\n' && (line.empty() || line.back() == '\n')) line.append(q, 1, string::npos);
             else line += q;

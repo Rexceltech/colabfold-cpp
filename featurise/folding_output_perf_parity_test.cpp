@@ -1339,7 +1339,8 @@ void runDifferentialParitySuite(const fs::path& dir) {
     bGot["atom_site"]["Cartn_z"][2] = "-12.";
     bGot["note_cat"] = {
         {"k1", {"", "plain", "with space", "has'sq", "has\"dq", "both 'sq' and \"dq\"", "multi\nline",
-                "loop_", "DATA_foo", "save_bar", "stop_", "GLOBAL_", "_leading_us", ";leading_semi"}}
+                "loop_", "DATA_foo", "save_bar", "stop_", "GLOBAL_", "_leading_us", ";leading_semi",
+                "$lead_dollar", "[Fe4S4]", "]lead_bracket", "has\vvtab", "has\fff"}}
     };
     Block bWant = bGot;
     publishCif(bGot, fx.job, fx.chainMap);

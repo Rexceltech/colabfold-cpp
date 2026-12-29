@@ -346,15 +346,6 @@ inline Block parseBlock(const string& text, bool strict = false) {
   bool atLineStart = true;
   bool seenData = false;
 
-  auto eqCI = [](const char* p, const char* target, size_t len) {
-    for (size_t k = 0; k < len; ++k) {
-      char c = p[k];
-      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-      if (c != target[k]) return false;
-    }
-    return true;
-  };
-
   struct TokView {
     std::string_view sv;
     bool quoted = false;
@@ -425,16 +416,16 @@ inline Block parseBlock(const string& text, bool strict = false) {
       tv.quoted = false;
       pos = j;
       if (tv.sv.size() >= 5 && tv.sv[4] == '_') {
-        if (eqCI(tv.sv.data(), "data_", 5)) {
+        if (eqAsciiCI(tv.sv.data(), "data_", 5)) {
           tv.isData = true;
           if (!strict) {
             if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
             seenData = true;
           }
-        } else if (eqCI(tv.sv.data(), "save_", 5)) tv.isSave = true;
-        else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "loop_", 5)) tv.isLoop = true;
-        else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "stop_", 5)) tv.isStop = true;
-      } else if (tv.sv.size() == 7 && tv.sv[6] == '_' && eqCI(tv.sv.data(), "global_", 7)) {
+        } else if (eqAsciiCI(tv.sv.data(), "save_", 5)) tv.isSave = true;
+        else if (tv.sv.size() == 5 && eqAsciiCI(tv.sv.data(), "loop_", 5)) tv.isLoop = true;
+        else if (tv.sv.size() == 5 && eqAsciiCI(tv.sv.data(), "stop_", 5)) tv.isStop = true;
+      } else if (tv.sv.size() == 7 && tv.sv[6] == '_' && eqAsciiCI(tv.sv.data(), "global_", 7)) {
         tv.isGlobalWord = true;
       }
       return true;

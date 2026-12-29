@@ -825,6 +825,51 @@ inline void finalizeAll5Base(const fs::path& jobPath, const fs::path& primary, c
   }
 }
 
+// Independent unbuffered reference serializer (exact pre-SSOT origin/faster serialize()).
+inline std::string serializeBase(const Block& block, const std::string& name = "fold") {
+  size_t est = 32;
+  for (const auto& [cat, columns] : block) {
+    if (columns.empty()) continue;
+    const size_t n = columns.begin()->second.size();
+    est += columns.size() * (cat.size() + 20) + n * columns.size() * 8;
+  }
+  std::string out;
+  out.reserve(est);
+  out += "data_"; out += name; out += "\n#\n";
+  std::vector<const std::vector<std::string>*> colVecs;
+  for (const auto& [cat, columns] : block) {
+    if (columns.empty() || columns.begin()->second.empty()) continue;
+    const size_t n = columns.begin()->second.size();
+    if (cat == "chem_comp" && n == 1) {
+      for (const auto& [col, vals] : columns) {
+        if (vals.size() != 1) throw std::runtime_error("Ragged CIF category " + cat);
+        out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back(' ');
+        quoteInto(vals[0], out);
+        out.push_back('\n');
+      }
+      out += "#\n"; continue;
+    }
+    out += "loop_\n";
+    colVecs.clear();
+    colVecs.reserve(columns.size());
+    for (const auto& [col, vals] : columns) {
+      if (vals.size() != n) throw std::runtime_error("Ragged CIF category " + cat);
+      out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back('\n');
+      colVecs.push_back(&vals);
+    }
+    const size_t ncols = colVecs.size();
+    for (size_t r = 0; r < n; ++r) {
+      for (size_t c = 0; c < ncols; ++c) {
+        quoteInto((*colVecs[c])[r], out);
+        out.push_back(' ');
+      }
+      out.push_back('\n');
+    }
+    out += "#\n";
+  }
+  return out;
+}
+
 }  // namespace base18d977e
 
 // ---- Retained #395 tests (verbatim) ----
@@ -1304,11 +1349,15 @@ void assertBlocksSha256Equal(const Block& got, const Block& want, const std::str
   check(got == want, label + ": Block map mismatch");
   const std::string sGotPar = out_detail::fastSerializeCif(got, "fold", true);
   const std::string sGotSer = out_detail::fastSerializeCif(got, "fold", false);
-  const std::string sWant = serialize(want, "fold");
-  check(sGotPar == sWant && Sha256::hex(sGotPar) == Sha256::hex(sWant),
-        label + ": parallel fastSerializeCif SHA-256 mismatch vs serialize()");
-  check(sGotSer == sWant && Sha256::hex(sGotSer) == Sha256::hex(sWant),
-        label + ": serial fastSerializeCif SHA-256 mismatch vs serialize()");
+  const std::string sGotDef = serialize(got, "fold");
+  const std::string sWant = base18d977e::serializeBase(want, "fold");
+  const std::string hWant = Sha256::hex(sWant);
+  check(sGotPar == sWant && Sha256::hex(sGotPar) == hWant,
+        label + ": parallel fastSerializeCif SHA-256 mismatch vs unbuffered reference");
+  check(sGotSer == sWant && Sha256::hex(sGotSer) == hWant,
+        label + ": serial fastSerializeCif SHA-256 mismatch vs unbuffered reference");
+  check(sGotDef == sWant && Sha256::hex(sGotDef) == hWant,
+        label + ": serialize() SHA-256 mismatch vs unbuffered reference");
 }
 
 void runDifferentialParitySuite(const fs::path& dir) {
@@ -1623,19 +1672,20 @@ void runBenchmarks(const fs::path& dir, int rounds) {
       [&]() { Block b = proto30k; publishCif(b, fx30k.job, fx30k.chainMap); sink = sink + b.size(); });
   }
 
-  // 4. serialize vs fastSerializeCif (parallel & serial): 29,955-atom published Block (~2.5 MB mmCIF)
+  // 4. unbuffered serializeBase vs fastSerializeCif (parallel & serial): 29,955-atom published Block (~2.5 MB mmCIF)
   {
     const auto fx30k = makeComplexFixture(12, 312, 8, true, 4, false, false, 9031);
     Block pub30k = cif(fx30k.rawCif);
     publishCif(pub30k, fx30k.job, fx30k.chainMap);
-    const std::string refSer = serialize(pub30k);
+    const std::string refSer = base18d977e::serializeBase(pub30k);
     check(out_detail::fastSerializeCif(pub30k, "fold", false) == refSer, "ser30k serial exact");
     check(out_detail::fastSerializeCif(pub30k, "fold", true) == refSer, "ser30k parallel exact");
+    check(serialize(pub30k) == refSer, "ser30k serialize() exact");
     runPairedAbba("mmCIF serialize (serial): 29,955-atom published Block", rounds, 2,
-      [&]() { auto s = serialize(pub30k); sink = sink + s.size(); },
+      [&]() { auto s = base18d977e::serializeBase(pub30k); sink = sink + s.size(); },
       [&]() { auto s = out_detail::fastSerializeCif(pub30k, "fold", false); sink = sink + s.size(); });
     runPairedAbba("mmCIF serialize (parallel): 29,955-atom published Block", rounds, 2,
-      [&]() { auto s = serialize(pub30k); sink = sink + s.size(); },
+      [&]() { auto s = base18d977e::serializeBase(pub30k); sink = sink + s.size(); },
       [&]() { auto s = out_detail::fastSerializeCif(pub30k, "fold", true); sink = sink + s.size(); });
   }
 
